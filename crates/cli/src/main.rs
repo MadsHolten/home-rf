@@ -1,5 +1,5 @@
-//! `home-rf`: log home radio devices from an RTL-SDR dongle or a recording. Today one
-//! protocol, `uponor` (Uponor Smatrix Wave thermostats).
+//! `home-rf`: log home radio devices from an RTL-SDR dongle or a recording: `uponor` (Uponor
+//! Smatrix Wave thermostats) and `wmbus` (Wireless M-Bus meters).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -10,33 +10,45 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{Local, TimeZone};
-use home_rf_uponor::{parse, to_json, Decoder, Packet, CARRIER_HZ, SAMPLE_RATE, TUNE_HZ};
+use home_rf_uponor::{parse, Packet};
+use home_rf_wmbus::{techem, Telegram};
 
 const HELP: &str = "\
 home-rf - receive-only decoder for home radio devices on 868 MHz, with an RTL-SDR
 
 USAGE:
-  home-rf uponor [options]                live from an RTL-SDR (starts rtl_sdr itself)
-  home-rf uponor --file cap.cu8 --fc 868000000 --fs 2400000
+  home-rf <protocol> [options]            live from an RTL-SDR (starts rtl_sdr itself)
+  home-rf <protocol> --file cap.cu8 --fc 868000000 --fs 2400000
 
 PROTOCOLS:
   uponor               Uponor Smatrix Wave thermostats and controllers (868.275 MHz)
+  wmbus                Wireless M-Bus meters, modes T1 and C1 (868.95 MHz); reads Techem
+                       water meters
 
 OPTIONS:
   --file PATH          decode a recorded .cu8 file instead of the dongle
-  --fc HZ              centre frequency (default 868200000)
+  --fc HZ              centre frequency (default 868200000 uponor, 868700000 wmbus)
   --fs HZ              sample rate (default 1024000)
   --gain DB            tuner gain (default 15; a near controller overloads at 30)
   --ppm N              dongle frequency correction (default 0)
-  --log PATH           JSON-lines file to append packets to (default uponor.jsonl)
-  --names PATH         JSON file {\"1a2b\": \"Living room\", ...} naming thermostats
-  --controllers IDS    comma-separated controller ids to keep, e.g. 1e2c; the radio also
-                       carries the neighbours' systems
+  --log PATH           JSON-lines file to append to (default <protocol>.jsonl)
+  --names PATH         JSON file {\"1a2b\": \"Living room\", ...} naming devices
+  --controllers IDS    uponor: comma-separated controller ids to keep, e.g. 1e2c; the radio
+                       also carries the neighbours' systems
+  --meters IDS         wmbus: comma-separated meter ids to keep, e.g. 12345678; without it
+                       every meter in range is logged, the neighbours' too
   --quiet              no line per packet, only the table
   -h, --help           this text
 ";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    Uponor,
+    Wmbus,
+}
+
 struct Args {
+    protocol: Protocol,
     file: Option<String>,
     fc: f64,
     fs: f64,
@@ -45,30 +57,42 @@ struct Args {
     log: String,
     names: Option<String>,
     controllers: HashSet<String>,
+    meters: HashSet<String>,
     quiet: bool,
 }
 
+fn ids(s: String) -> HashSet<String> {
+    s.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()
+}
+
 fn args() -> Args {
-    let mut a = Args {
-        file: None,
-        fc: TUNE_HZ,
-        fs: SAMPLE_RATE,
-        gain: "15".into(),
-        ppm: "0".into(),
-        log: "uponor.jsonl".into(),
-        names: None,
-        controllers: HashSet::new(),
-        quiet: false,
-    };
     let mut it = std::env::args().skip(1).peekable();
-    match it.next().as_deref() {
-        Some("uponor") => {}
+    let protocol = match it.next().as_deref() {
+        Some("uponor") => Protocol::Uponor,
+        Some("wmbus") => Protocol::Wmbus,
         Some("-h" | "--help") | None => {
             print!("{HELP}");
             std::process::exit(0)
         }
         Some(other) => die(&format!("unknown protocol {other}\n\n{HELP}")),
-    }
+    };
+    let (fc, fs, log) = match protocol {
+        Protocol::Uponor => (home_rf_uponor::TUNE_HZ, home_rf_uponor::SAMPLE_RATE, "uponor.jsonl"),
+        Protocol::Wmbus => (home_rf_wmbus::TUNE_HZ, home_rf_wmbus::SAMPLE_RATE, "wmbus.jsonl"),
+    };
+    let mut a = Args {
+        protocol,
+        file: None,
+        fc,
+        fs,
+        gain: "15".into(),
+        ppm: "0".into(),
+        log: log.into(),
+        names: None,
+        controllers: HashSet::new(),
+        meters: HashSet::new(),
+        quiet: false,
+    };
     while let Some(k) = it.next() {
         let mut val = |name: &str| it.next().unwrap_or_else(|| die(&format!("{name} needs a value")));
         match k.as_str() {
@@ -79,13 +103,8 @@ fn args() -> Args {
             "--ppm" => a.ppm = val("--ppm"),
             "--log" => a.log = val("--log"),
             "--names" => a.names = Some(val("--names")),
-            "--controllers" => {
-                a.controllers = val("--controllers")
-                    .split(',')
-                    .map(|s| s.trim().to_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            }
+            "--controllers" => a.controllers = ids(val("--controllers")),
+            "--meters" => a.meters = ids(val("--meters")),
             "--quiet" => a.quiet = true,
             "-h" | "--help" => {
                 print!("{HELP}");
@@ -178,6 +197,185 @@ impl Table {
     }
 }
 
+/// Latest reading per meter, printed when something changes.
+struct Meters {
+    names: HashMap<String, String>,
+    state: BTreeMap<String, MeterState>,
+}
+
+#[derive(Default)]
+struct MeterState {
+    kind: String,
+    total: Option<f64>,
+    date: String,
+    seen: String,
+    count: usize,
+}
+
+impl Meters {
+    fn update(&mut self, t: &Telegram, time: &str) {
+        let Some(h) = t.header() else { return };
+        let s = self.state.entry(h.id.clone()).or_default();
+        let mut changed = s.count == 0;
+        if let Some(w) = techem::parse(&h, t.payload()) {
+            changed |= s.total != Some(w.total_m3()) || s.date != w.date.iso();
+            s.kind = w.kind.as_str().into();
+            s.total = Some(w.total_m3());
+            s.date = w.date.iso();
+        } else if let Some(k) = techem::Kind::from_type(h.device_type) {
+            s.kind = k.as_str().into();
+        } else if s.kind.is_empty() {
+            s.kind = format!("{} {:02x}", h.manufacturer, h.device_type);
+        }
+        s.seen = time[11..19].to_string();
+        s.count += 1;
+        if changed {
+            self.print();
+        }
+    }
+
+    fn print(&self) {
+        println!("\n{:<12} {:<10} {:<12} {:>9} {:<7}  {:<8} tg", "meter", "id", "kind", "m3", "of", "seen");
+        for (id, s) in &self.state {
+            println!(
+                "{:<12} {:<10} {:<12} {:>9} {:<7}  {:<8} {}",
+                self.names.get(id).map_or("", |s| s.as_str()),
+                id,
+                s.kind,
+                s.total.map_or("-".to_string(), |v| format!("{v:.1}")),
+                s.date,
+                s.seen,
+                s.count
+            );
+        }
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// Turns raw IQ into log lines and a table: one per protocol.
+trait Sink {
+    fn feed(&mut self, raw: &[u8], t_end: f64);
+    fn finish(&mut self);
+}
+
+struct Common {
+    log: File,
+    names: HashMap<String, String>,
+    live: bool,
+    quiet: bool,
+    /// When each payload was last seen, to drop exact repeats.
+    seen: HashMap<Vec<u8>, f64>,
+}
+
+impl Common {
+    /// Live, devices repeat themselves: drop exact repeats within 3 s.
+    fn repeat(&mut self, payload: &[u8]) -> bool {
+        if !self.live {
+            return false;
+        }
+        let t = now();
+        if self.seen.get(payload).is_some_and(|last| t - last < 3.0) {
+            return true;
+        }
+        self.seen.insert(payload.to_vec(), t);
+        self.seen.retain(|_, last| t - *last < 60.0);
+        false
+    }
+
+    fn write(&mut self, m: serde_json::Map<String, serde_json::Value>) {
+        let _ = writeln!(self.log, "{}", serde_json::Value::Object(m));
+        let _ = self.log.flush();
+    }
+}
+
+struct Uponor {
+    c: Common,
+    dec: home_rf_uponor::Decoder,
+    keep: HashSet<String>,
+    table: Table,
+}
+
+impl Sink for Uponor {
+    fn feed(&mut self, raw: &[u8], t_end: f64) {
+        let mut got = Vec::new();
+        self.dec.feed(raw, t_end, &mut |p| got.push(p));
+        for pk in got {
+            let r = parse(&pk.payload);
+            if !self.keep.is_empty() && !r.controller.as_ref().is_some_and(|c| self.keep.contains(c)) {
+                continue;
+            }
+            if self.c.repeat(&pk.payload) {
+                continue;
+            }
+            let time = iso(pk.time);
+            self.c.write(home_rf_uponor::to_json(&pk, &time));
+            if !self.c.quiet {
+                let tid = r.thermostat.clone().unwrap_or_else(|| "?".into());
+                let vals: Vec<String> = ["room_c", "setpoint_c"]
+                    .iter()
+                    .filter_map(|k| r.get(k).map(|v| format!("{k}={v}")))
+                    .collect();
+                println!(
+                    "{} {:<10} {:<4} {} {}",
+                    &time[11..23],
+                    r.from().as_str(),
+                    tid,
+                    self.c.names.get(&tid).map_or("", |s| s.as_str()),
+                    vals.join(" ")
+                );
+            }
+            self.table.update(&pk, &time);
+        }
+    }
+
+    fn finish(&mut self) {
+        self.table.print();
+    }
+}
+
+struct Wmbus {
+    c: Common,
+    dec: home_rf_wmbus::Decoder,
+    keep: HashSet<String>,
+    table: Meters,
+}
+
+impl Sink for Wmbus {
+    fn feed(&mut self, raw: &[u8], t_end: f64) {
+        let mut got = Vec::new();
+        self.dec.feed(raw, t_end, &mut |t| got.push(t));
+        for t in got {
+            let Some(h) = t.header() else { continue };
+            if !self.keep.is_empty() && !self.keep.contains(&h.id) {
+                continue;
+            }
+            if self.c.repeat(&t.frame) {
+                continue;
+            }
+            let time = iso(t.time);
+            self.c.write(home_rf_wmbus::to_json(&t, &time));
+            if !self.c.quiet {
+                let what = techem::parse(&h, t.payload())
+                    .map_or_else(|| format!("ci {:02x}", h.ci), |w| format!("{} {:.1} m3", w.kind.as_str(), w.total_m3()));
+                println!(
+                    "{} {} {} {} {} {}",
+                    &time[11..23],
+                    t.mode.as_str(),
+                    h.manufacturer,
+                    h.id,
+                    self.c.names.get(&h.id).map_or("", |s| s.as_str()),
+                    what
+                );
+            }
+            self.table.update(&t, &time);
+        }
+    }
+
+    fn finish(&mut self) {
+        self.table.print();
+    }
+}
+
 fn main() {
     let a = args();
     let names: HashMap<String, String> = match &a.names {
@@ -187,53 +385,37 @@ fn main() {
         }
         None => HashMap::new(),
     };
-    let mut log = OpenOptions::new()
+    let log = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&a.log)
         .unwrap_or_else(|e| die(&format!("{}: {e}", a.log)));
-    let mut table = Table { names: names.clone(), state: BTreeMap::new() };
-    let mut seen: HashMap<Vec<u8>, f64> = HashMap::new();
-    let live = a.file.is_none();
-    let quiet = a.quiet;
-    let keep = a.controllers.clone();
-
-    let mut on_packet = |pk: Packet| {
-        let r = parse(&pk.payload);
-        if !keep.is_empty() && !r.controller.as_ref().is_some_and(|c| keep.contains(c)) {
-            return;
-        }
-        // Thermostats and controllers repeat themselves; drop exact repeats within 3 s.
-        if live {
-            let t = now();
-            if seen.get(&pk.payload).is_some_and(|last| t - last < 3.0) {
-                return;
+    let c = Common { log, names: names.clone(), live: a.file.is_none(), quiet: a.quiet, seen: HashMap::new() };
+    let (mut sink, carrier): (Box<dyn Sink>, f64) = match a.protocol {
+        Protocol::Uponor => (
+            Box::new(Uponor {
+                c,
+                dec: home_rf_uponor::Decoder::new(a.fc, a.fs),
+                keep: a.controllers.clone(),
+                table: Table { names, state: BTreeMap::new() },
+            }),
+            home_rf_uponor::CARRIER_HZ,
+        ),
+        Protocol::Wmbus => {
+            if a.meters.is_empty() {
+                eprintln!("no --meters given: logging every meter in range, the neighbours' too");
             }
-            seen.insert(pk.payload.clone(), t);
-            seen.retain(|_, last| t - *last < 60.0);
+            (
+                Box::new(Wmbus {
+                    c,
+                    dec: home_rf_wmbus::Decoder::new(a.fc, a.fs),
+                    keep: a.meters.clone(),
+                    table: Meters { names, state: BTreeMap::new() },
+                }),
+                home_rf_wmbus::CARRIER_HZ,
+            )
         }
-        let time = iso(pk.time);
-        let _ = writeln!(log, "{}", serde_json::Value::Object(to_json(&pk, &time)));
-        let _ = log.flush();
-        if !quiet {
-            let tid = r.thermostat.clone().unwrap_or_else(|| "?".into());
-            let vals: Vec<String> = ["room_c", "setpoint_c"]
-                .iter()
-                .filter_map(|k| r.get(k).map(|v| format!("{k}={v}")))
-                .collect();
-            println!(
-                "{} {:<10} {:<4} {} {}",
-                &time[11..23],
-                r.from().as_str(),
-                tid,
-                names.get(&tid).map_or("", |s| s.as_str()),
-                vals.join(" ")
-            );
-        }
-        table.update(&pk, &time);
     };
-
-    let mut dec = Decoder::new(a.fc, a.fs);
     let block = (a.fs * 0.25) as usize * 2;
     let mut buf = vec![0u8; block];
 
@@ -247,10 +429,9 @@ fn main() {
                 break;
             }
             done += n;
-            dec.feed(&buf[..n & !1], t0 + done as f64 / 2.0 / a.fs, &mut on_packet);
+            sink.feed(&buf[..n & !1], t0 + done as f64 / 2.0 / a.fs);
         }
-        drop(on_packet);
-        table.print();
+        sink.finish();
         return;
     }
 
@@ -269,7 +450,7 @@ fn main() {
         .unwrap_or_else(|e| die(&format!("cannot start rtl_sdr ({e}); install librtlsdr")));
     println!(
         "listening on {:.3} MHz (gain {} dB), logging to {} - Ctrl-C to stop",
-        CARRIER_HZ / 1e6,
+        carrier / 1e6,
         a.gain,
         a.log
     );
@@ -279,12 +460,11 @@ fn main() {
         if n < block {
             break;
         }
-        dec.feed(&buf, now(), &mut on_packet);
+        sink.feed(&buf, now());
     }
     let _ = child.kill();
     let _ = child.wait();
-    drop(on_packet);
-    table.print();
+    sink.finish();
 }
 
 fn read_full(r: &mut impl Read, buf: &mut [u8]) -> usize {

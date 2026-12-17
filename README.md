@@ -6,8 +6,7 @@ on 868 MHz. All you need is a cheap RTL-SDR dongle.
 | Protocol | Devices | What is read | Docs |
 | --- | --- | --- | --- |
 | `uponor` | Uponor Smatrix Wave (T-166 and other thermostats, their controllers) | room temperature, setpoint, limits | [docs/uponor.md](docs/uponor.md) |
-
-Next: Wireless M-Bus (EN 13757-4), starting with Techem water meters.
+| `wmbus` | Wireless M-Bus meters, modes T1 and C1 (EN 13757-4) | every meter's header; the counter of Techem water meters | [docs/wmbus.md](docs/wmbus.md) |
 
 ```
 $ home-rf uponor --controllers 1e2c --names names.json
@@ -27,10 +26,12 @@ It is a Cargo workspace written in Rust:
 | --- | --- |
 | `home-rf-sdr` (`crates/sdr`) | The radio part, the same for every protocol. Raw RTL-SDR IQ in. A `Channel` per protocol mixes its frequency to 0 Hz, filters, decimates and finds bursts. `fsk` demodulates and slices bits. Also the CRC-16 the protocols use |
 | `home-rf-uponor` (`crates/uponor`) | Uponor: the channel, the packet framing and the payload |
+| `home-rf-wmbus` (`crates/wmbus`) | Wireless M-Bus: the channel, modes T and C, frame formats A and B, the header, and Techem's readings |
 | `home-rf` (`crates/cli`) | The command `home-rf <protocol>`: live from a dongle or from a recording, a JSON-lines log and a table |
 
 One dongle can serve several protocols at once if their frequencies fit in its sample rate.
-Each protocol then gets its own `Channel` over the same samples.
+Each protocol then gets its own `Channel` over the same samples. Uponor (868.275 MHz) and
+wM-Bus (868.95 MHz) both fit with the dongle at 868.6 MHz and 2.048 Msps.
 
 ## Requirements
 
@@ -49,7 +50,14 @@ home-rf uponor                                   # live; logs to ./uponor.jsonl
 home-rf uponor --controllers 1e2c                # only your own system
 home-rf uponor --names names.json --quiet        # room names, table only
 home-rf uponor --file capture.cu8 --fc 868000000 --fs 2400000   # decode a recording
+
+home-rf wmbus                                    # every meter in range; logs to ./wmbus.jsonl
+home-rf wmbus --meters 12345678,87654321         # only your own meters
 ```
+
+In a block of flats the radio carries the neighbours' devices too. Use `--controllers` and
+`--meters` to keep only your own; [docs/uponor.md](docs/uponor.md) and
+[docs/wmbus.md](docs/wmbus.md) say how to find them.
 
 Press Ctrl-C to stop. The final table is printed when it exits.
 
@@ -81,7 +89,8 @@ Exact repeats within 3 seconds are dropped.
 Depend on the protocol crates from git:
 
 ```toml
-home-rf-uponor = { git = "https://github.com/MadsHolten/home-rf", tag = "v0.3.0" }
+home-rf-uponor = { git = "https://github.com/MadsHolten/home-rf", tag = "v0.4.0" }
+home-rf-wmbus = { git = "https://github.com/MadsHolten/home-rf", tag = "v0.4.0" }
 ```
 
 ```rust
@@ -91,6 +100,16 @@ let mut dec = Decoder::new(TUNE_HZ, SAMPLE_RATE);   // what the dongle is set to
 dec.feed(&iq_bytes, unix_time_of_last_sample, &mut |pk| {
     let r = parse(&pk.payload);
     println!("{:?} room {:?} set {:?}", r.thermostat, r.get("room_c"), r.get("setpoint_c"));
+});
+
+use home_rf_wmbus::techem;
+
+let mut dec = home_rf_wmbus::Decoder::new(home_rf_wmbus::TUNE_HZ, home_rf_wmbus::SAMPLE_RATE);
+dec.feed(&iq_bytes, unix_time_of_last_sample, &mut |t| {
+    let Some(h) = t.header() else { return };
+    if let Some(w) = techem::parse(&h, t.payload()) {
+        println!("{} {} {:.1} m3", h.id, w.kind.as_str(), w.total_m3());
+    }
 });
 ```
 

@@ -1,0 +1,12 @@
+[package]
+name = "home-rf-wmbus"
+description = "Wireless M-Bus (EN 13757-4, modes T1 and C1) for home-rf: decoder, link layer and Techem meters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["rtl-sdr", "wmbus", "m-bus", "techem", "meter"]
+
+[dependencies]
+home-rf-sdr.workspace = true
+serde_json.workspace = true
