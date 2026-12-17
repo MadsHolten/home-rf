@@ -48,7 +48,12 @@ Press Ctrl-C to stop. The final table is printed when the decoder exits.
 ### As a library
 
 The crate is also a library, `uponor_wave_rf`. Use it to build the decoder into your own
-program:
+program. Without default features it depends only on `serde_json`:
+
+```toml
+uponor-wave-rf = { git = "https://github.com/MadsHolten/uponor-wave-rf", tag = "v0.2.1", default-features = false }
+```
+
 
 ```rust
 use uponor_wave_rf::{Decoder, parse};
