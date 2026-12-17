@@ -1,30 +1,16 @@
-[package]
-name = "uponor-wave-rf"
-version = "0.2.2"
+[workspace]
+resolver = "2"
+members = ["crates/sdr", "crates/uponor", "crates/cli"]
+
+[workspace.package]
+version = "0.3.0"
 edition = "2021"
-description = "Receive-only RTL-SDR decoder for Uponor Smatrix Wave thermostats (868 MHz)"
 license = "MIT"
-repository = "https://github.com/MadsHolten/uponor-wave-rf"
-keywords = ["rtl-sdr", "uponor", "sdr", "cc1101", "home-automation"]
-categories = ["command-line-utilities"]
+repository = "https://github.com/MadsHolten/home-rf"
 
-[lib]
-name = "uponor_wave_rf"
-path = "src/lib.rs"
-
-[[bin]]
-name = "uponor-rf"
-path = "src/main.rs"
-required-features = ["cli"]
-
-[features]
-# The command-line tool. The library alone needs only serde_json.
-default = ["cli"]
-cli = ["dep:chrono", "dep:ctrlc"]
-
-[dependencies]
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"], optional = true }
-ctrlc = { version = "3", optional = true }
+[workspace.dependencies]
+home-rf-sdr = { path = "crates/sdr", version = "0.3.0" }
+home-rf-uponor = { path = "crates/uponor", version = "0.3.0" }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]

@@ -149,6 +149,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
+name = "home-rf"
+version = "0.3.0"
+dependencies = [
+ "chrono",
+ "ctrlc",
+ "home-rf-sdr",
+ "home-rf-uponor",
+ "serde_json",
+]
+
+[[package]]
+name = "home-rf-sdr"
+version = "0.3.0"
+
+[[package]]
+name = "home-rf-uponor"
+version = "0.3.0"
+dependencies = [
+ "home-rf-sdr",
+ "serde_json",
+]
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -366,15 +389,6 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
-
-[[package]]
-name = "uponor-wave-rf"
-version = "0.2.2"
-dependencies = [
- "chrono",
- "ctrlc",
- "serde_json",
-]
 
 [[package]]
 name = "wasm-bindgen"

@@ -1,102 +1,71 @@
-# uponor-wave-rf
+# home-rf
 
-A receive-only decoder for the radio of **Uponor Smatrix Wave** underfloor-heating systems
-(T-166 thermostats and their controllers), using a cheap RTL-SDR dongle.
+Receive-only decoders for the radio devices in a home: heating, meters and sensors that talk
+on 868 MHz. All you need is a cheap RTL-SDR dongle.
 
-It reads each thermostat's **room temperature** and **setpoint**, and the limits the controller
-gives it. It logs every packet as JSON lines and keeps a live table of all thermostats:
+| Protocol | Devices | What is read | Docs |
+| --- | --- | --- | --- |
+| `uponor` | Uponor Smatrix Wave (T-166 and other thermostats, their controllers) | room temperature, setpoint, limits | [docs/uponor.md](docs/uponor.md) |
+
+Next: Wireless M-Bus (EN 13757-4), starting with Techem water meters.
 
 ```
+$ home-rf uponor --controllers 1e2c --names names.json
 thermostat   ctl    room    set   min   max  seen     pk
-1a2b         2c     22.6   23.0   5.0  35.0  13:41:28 10
-1a3c         2c     22.7   15.5   5.0  35.0  13:42:11 3
+Living room  2c     22.6   23.0   5.0  35.0  13:41:28 10
+Bedroom      2c     22.7   15.5   5.0  35.0  13:42:11 3
 ```
 
-This is an independent project. It is not made, endorsed or supported by Uponor. It only
-listens and never transmits.
+This is an independent project. It is not made, endorsed or supported by any of the makers
+whose devices it reads. It only listens and never transmits.
 
-It is written in Rust. It runs comfortably on a Raspberry Pi: four minutes of
-2.4 Msps IQ decode in about 7 s on an Apple M-series machine. Live, it reads 1.024 Msps.
+## The parts
+
+It is a Cargo workspace written in Rust:
+
+| Crate | What |
+| --- | --- |
+| `home-rf-sdr` (`crates/sdr`) | The radio part, the same for every protocol. Raw RTL-SDR IQ in. A `Channel` per protocol mixes its frequency to 0 Hz, filters, decimates and finds bursts. `fsk` demodulates and slices bits. Also the CRC-16 the protocols use |
+| `home-rf-uponor` (`crates/uponor`) | Uponor: the channel, the packet framing and the payload |
+| `home-rf` (`crates/cli`) | The command `home-rf <protocol>`: live from a dongle or from a recording, a JSON-lines log and a table |
+
+One dongle can serve several protocols at once if their frequencies fit in its sample rate.
+Each protocol then gets its own `Channel` over the same samples.
 
 ## Requirements
 
-- An RTL-SDR dongle (tested with an RTL-SDR Blog V4).
-- `rtl_sdr` from librtlsdr (`brew install librtlsdr` or `apt install rtl-sdr`). The decoder
-  starts it and reads its output, so no USB library is linked in.
+- An RTL-SDR dongle (tested with an RTL-SDR Blog V4; check that `rtl_test` recognises it).
+- `rtl_sdr` from librtlsdr (`brew install librtlsdr` or `apt install rtl-sdr`). home-rf starts
+  it and reads its output, so no USB library is linked in.
 - Rust, to build.
 
-## Build
+## Build and run
 
 ```sh
-cargo build --release          # binary: target/release/uponor-rf
-cargo install --path .         # or install it
+cargo build --release                # binary: target/release/home-rf
+cargo install --path crates/cli      # or install it
+
+home-rf uponor                                   # live; logs to ./uponor.jsonl
+home-rf uponor --controllers 1e2c                # only your own system
+home-rf uponor --names names.json --quiet        # room names, table only
+home-rf uponor --file capture.cu8 --fc 868000000 --fs 2400000   # decode a recording
 ```
 
-## Usage
+Press Ctrl-C to stop. The final table is printed when it exits.
 
-```sh
-uponor-rf                                        # live; logs to ./uponor.jsonl
-uponor-rf --controllers 1e2c                     # only your own system
-uponor-rf --names names.json --quiet             # room names, table only
-uponor-rf --file capture.cu8 --fc 868000000 --fs 2400000   # decode a recording
-```
+`home-rf --help` lists every option:
 
-Press Ctrl-C to stop. The final table is printed when the decoder exits.
-
-`uponor-rf --help` lists every option.
-
-### As a library
-
-The crate is also a library, `uponor_wave_rf`. Use it to build the decoder into your own
-program. Without default features it depends only on `serde_json`:
-
-```toml
-uponor-wave-rf = { git = "https://github.com/MadsHolten/uponor-wave-rf", tag = "v0.2.2", default-features = false }
-```
-
-
-```rust
-use uponor_wave_rf::{Decoder, parse};
-
-let mut dec = Decoder::new(868.2e6, 1.024e6);  // tuned frequency, sample rate
-dec.feed(&iq_bytes, unix_time_of_last_sample, &mut |pk| {
-    let r = parse(&pk.payload);
-    println!("{:?} room {:?} set {:?}", r.thermostat, r.get("room_c"), r.get("setpoint_c"));
-});
-```
-
-`Decoder::feed` takes raw `u8` IQ bytes as an RTL-SDR delivers them. `parse` reads a payload
-into the controller id, the thermostat id and the fields.
-
-### Keep only your own system
-
-In apartment blocks and terraced houses you will hear the neighbours' systems as well, because
-every Uponor Wave system shares the frequency. To keep only your own:
-
-1. Run the decoder.
-2. Change the setpoint on one of your thermostats.
-3. Note the controller id (`ctl`) that shows up.
-4. Pass that id to `--controllers`.
-
-### Name the rooms
-
-`--names` takes a JSON file that maps thermostat ids to names:
-
-```json
-{ "1a2b": "Living room", "1a3c": "Bedroom" }
-```
-
-Find each id the same way, by changing the setpoint on one thermostat at a time.
-
-### Options
-
-- `--gain` is in dB and defaults to 15. A controller close to the dongle can overload it at
-  higher gain.
+- `--gain` is in dB and defaults to 15. A device close to the dongle can overload it at higher
+  gain.
 - `--ppm` corrects the dongle's frequency error.
+- `--names` takes a JSON file that maps device ids to names:
+  `{ "1a2b": "Living room" }`.
+
+To record IQ for `--file`, run `rtl_sdr -f 868000000 -s 2400000 -g 15 capture.cu8`.
 
 ## Output
 
-One JSON object per line:
+One JSON object per line. For example, from `home-rf uponor`:
 
 ```json
 {"time": "2026-12-17T13:39:04.170+01:00", "mhz": 868.2687, "snr_db": 58.1,
@@ -107,54 +76,36 @@ One JSON object per line:
 
 Exact repeats within 3 seconds are dropped.
 
-## The protocol
+## As a library
 
-These findings come from captures of one installation. Corrections are welcome.
+Depend on the protocol crates from git:
 
-### Radio
+```toml
+home-rf-uponor = { git = "https://github.com/MadsHolten/home-rf", tag = "v0.3.0" }
+```
 
-| | |
-| --- | --- |
-| Frequency | about 868.27–868.28 MHz |
-| Modulation | 2-FSK, ±20 kHz deviation |
-| Bit rate | 38.4 kbit/s |
-| Preamble | 32 bits of `1010…` |
-| Sync word | `D3 91 D3 91` |
-| Packet | a length byte, the payload, then CRC-16 (poly `0x8005`, init `0xFFFF`) over the length byte and the payload |
+```rust
+use home_rf_uponor::{Decoder, parse, SAMPLE_RATE, TUNE_HZ};
 
-These are the defaults of a TI CC1101 radio. There is no encryption and no whitening.
+let mut dec = Decoder::new(TUNE_HZ, SAMPLE_RATE);   // what the dongle is set to
+dec.feed(&iq_bytes, unix_time_of_last_sample, &mut |pk| {
+    let r = parse(&pk.payload);
+    println!("{:?} room {:?} set {:?}", r.thermostat, r.get("room_c"), r.get("setpoint_c"));
+});
+```
 
-### Payload
+To share one dongle between protocols, build each protocol's `Channel` with its
+`channel()` config. Turn the bytes into samples once with `home_rf_sdr::to_complex`, feed them
+to every channel, and pass each channel's bursts to that protocol's `decode`.
 
-The payload starts with a 5-byte header, `19 00 <controller id, 2 bytes> 11`.
+## Adding a protocol
 
-Then come records. Each record is a key byte followed by a big-endian 16-bit value. The last
-two bytes are not understood yet.
-
-Temperatures are in **degrees Fahrenheit × 10**, as in Uponor's other interfaces. For example,
-`0x02DE` is 734, which is 73.4 °F or 23.0 °C.
-
-| Key | Meaning |
-| --- | --- |
-| `08` | thermostat id |
-| `07`, `0a` | ids of other device kinds (not identified) |
-| `40` | room temperature |
-| `3b` | setpoint |
-| `37` | minimum setpoint (5 °C seen) |
-| `38` | maximum setpoint (35 °C seen) |
-| `3c` | ECO setback, a temperature difference (4 °C seen) |
-| `2d`, `3d`, `3e`, `3f`, `0c`, `35` | not known yet (`3d` = `0040` was seen after a setpoint change) |
-
-### Exchange
-
-A thermostat sends a short frame with its room temperature (`40`). When the setpoint has
-changed, the frame also carries the new setpoint (`3b`). The controller answers about 120 ms
-later with a 34-byte frame that repeats the setpoint and the limits (`37`, `38`, `3c`).
-
-Controllers also send these frames for each thermostat on their own every so often. A
-setpoint change shows up within 4–6 seconds.
-
-There is also a short frame type, `11 08 <id> ff …`, that has not been decoded.
+1. Add a crate under `crates/` that depends on `home-rf-sdr`.
+2. Give it a `channel()` (centre, filter cutoff, decimated rate) and a `decode(&Burst)` that
+   checks its own framing and CRC.
+3. Add a subcommand in `crates/cli`.
+4. Document the protocol in `docs/`, as far as it is understood and with how it was found out.
+   Write decoders from the standards and from your own recordings, so the repository stays MIT.
 
 ## License
 

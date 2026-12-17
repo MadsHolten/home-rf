@@ -1,4 +1,5 @@
-//! `uponor-rf`: log Uponor Smatrix Wave thermostats from an RTL-SDR dongle or a recording.
+//! `home-rf`: log home radio devices from an RTL-SDR dongle or a recording. Today one
+//! protocol, `uponor` (Uponor Smatrix Wave thermostats).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -9,14 +10,17 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{Local, TimeZone};
-use uponor_wave_rf::{parse, to_json, Decoder, Packet, CARRIER_HZ};
+use home_rf_uponor::{parse, to_json, Decoder, Packet, CARRIER_HZ, SAMPLE_RATE, TUNE_HZ};
 
 const HELP: &str = "\
-uponor-rf - receive-only decoder for Uponor Smatrix Wave thermostats (868 MHz)
+home-rf - receive-only decoder for home radio devices on 868 MHz, with an RTL-SDR
 
 USAGE:
-  uponor-rf [options]                     live from an RTL-SDR (starts rtl_sdr itself)
-  uponor-rf --file cap.cu8 --fc 868000000 --fs 2400000
+  home-rf uponor [options]                live from an RTL-SDR (starts rtl_sdr itself)
+  home-rf uponor --file cap.cu8 --fc 868000000 --fs 2400000
+
+PROTOCOLS:
+  uponor               Uponor Smatrix Wave thermostats and controllers (868.275 MHz)
 
 OPTIONS:
   --file PATH          decode a recorded .cu8 file instead of the dongle
@@ -47,8 +51,8 @@ struct Args {
 fn args() -> Args {
     let mut a = Args {
         file: None,
-        fc: 868.2e6,
-        fs: 1.024e6,
+        fc: TUNE_HZ,
+        fs: SAMPLE_RATE,
         gain: "15".into(),
         ppm: "0".into(),
         log: "uponor.jsonl".into(),
@@ -56,7 +60,15 @@ fn args() -> Args {
         controllers: HashSet::new(),
         quiet: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = std::env::args().skip(1).peekable();
+    match it.next().as_deref() {
+        Some("uponor") => {}
+        Some("-h" | "--help") | None => {
+            print!("{HELP}");
+            std::process::exit(0)
+        }
+        Some(other) => die(&format!("unknown protocol {other}\n\n{HELP}")),
+    }
     while let Some(k) = it.next() {
         let mut val = |name: &str| it.next().unwrap_or_else(|| die(&format!("{name} needs a value")));
         match k.as_str() {

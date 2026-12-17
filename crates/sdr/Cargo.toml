@@ -1,0 +1,10 @@
+[package]
+name = "home-rf-sdr"
+description = "The radio part of home-rf: RTL-SDR IQ in, channels filtered and decimated, bursts found, FSK demodulated and sliced into bits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["rtl-sdr", "sdr", "fsk", "radio"]
+
+[dependencies]

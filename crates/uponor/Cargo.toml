@@ -1,0 +1,12 @@
+[package]
+name = "home-rf-uponor"
+description = "Uponor Smatrix Wave thermostats (868 MHz) for home-rf: decoder and protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["rtl-sdr", "uponor", "thermostat", "cc1101"]
+
+[dependencies]
+home-rf-sdr.workspace = true
+serde_json.workspace = true
