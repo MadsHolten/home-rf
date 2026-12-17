@@ -1,0 +1,4 @@
+*.cu8
+*.jsonl
+names.json
+__pycache__/
