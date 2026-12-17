@@ -74,12 +74,24 @@ pub struct Reading {
 pub enum Field {
     Celsius(f64),
     Raw(u16),
+    /// A yes or no read off a value's bits (`heat_demand`).
+    Flag(bool),
 }
 
 impl Reading {
     pub fn get(&self, name: &str) -> Option<f64> {
         self.fields.iter().find_map(|(n, v)| match v {
             Field::Celsius(c) if n == name => Some(*c),
+            _ => None,
+        })
+    }
+
+    /// Whether the room calls for heat: bit `0x0040` of the controller's key `3d`. It goes on
+    /// within about two seconds of the setpoint being turned above the room temperature, and
+    /// off again when it is turned below. `None` in frames that do not carry `3d`.
+    pub fn heat_demand(&self) -> Option<bool> {
+        self.fields.iter().find_map(|(n, v)| match v {
+            Field::Flag(b) if n == "heat_demand" => Some(*b),
             _ => None,
         })
     }
@@ -94,6 +106,9 @@ impl Reading {
         }
     }
 }
+
+/// The bit of key `3d` that says the room calls for heat.
+pub const HEAT_DEMAND: u16 = 0x0040;
 
 fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
@@ -128,6 +143,11 @@ pub fn parse(p: &[u8]) -> Reading {
             0x37 => r.fields.push(("min_setpoint_c".into(), Field::Celsius(f_to_c(v)))),
             0x38 => r.fields.push(("max_setpoint_c".into(), Field::Celsius(f_to_c(v)))),
             0x3c => r.fields.push(("eco_setback_c".into(), Field::Celsius(df_to_c(v)))),
+            // The other bits of `3d` are not known yet: the raw value is kept beside the flag.
+            0x3d => {
+                r.fields.push(("heat_demand".into(), Field::Flag(v & HEAT_DEMAND != 0)));
+                r.fields.push(("k3d".into(), Field::Raw(v)));
+            }
             _ => r.fields.push((format!("k{key:02x}"), Field::Raw(v))),
         }
         j += 3;
@@ -152,6 +172,7 @@ pub fn to_json(pk: &Packet, time_iso: &str) -> Map<String, Value> {
         let v = match v {
             Field::Celsius(c) => Value::from(*c),
             Field::Raw(x) => Value::from(format!("{x:04x}")),
+            Field::Flag(b) => Value::from(*b),
         };
         m.insert(n.clone(), v);
     }
@@ -252,6 +273,17 @@ mod tests {
         assert_eq!(r.get("min_setpoint_c"), Some(5.0));
         assert_eq!(r.get("max_setpoint_c"), Some(35.0));
         assert_eq!(r.get("setpoint_c"), Some(23.0));
+        assert_eq!(r.heat_demand(), Some(true));
         assert_eq!(r.from(), From::Controller);
+    }
+
+    #[test]
+    fn reads_the_heat_demand() {
+        // The same controller frame with `3d` = 0000: the room does not call for heat.
+        let r = parse(&unhex("19001e2c11081a2b2d7fff3d00000c002437019a3803b63b02de3c0048358000a819"));
+        assert_eq!(r.heat_demand(), Some(false));
+        // A thermostat's own frame does not carry it.
+        let t = parse(&unhex("19001e2c11081a2b4002d43e00403f0c023c00483b02de5112"));
+        assert_eq!(t.heat_demand(), None);
     }
 }

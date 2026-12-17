@@ -40,7 +40,13 @@ Temperatures are in **degrees Fahrenheit × 10**, as in Uponor's other interface
 | `37` | minimum setpoint (5 °C seen) |
 | `38` | maximum setpoint (35 °C seen) |
 | `3c` | ECO setback, a temperature difference (4 °C seen) |
-| `2d`, `3d`, `3e`, `3f`, `0c`, `35` | not known yet (`3d` = `0040` was seen after a setpoint change) |
+| `3d` | from the controller: bit `0040` = the room calls for heat (`heat_demand`) |
+| `2d` | probably the outdoor temperature; `7fff` when there is no outdoor sensor |
+| `3e`, `3f`, `0c`, `35` | not known yet |
+
+The heat demand was checked on a live system: with the room at 22.7 °C, turning the
+setpoint to 27 °C set bit `0040` of `3d` in the controller's next frame, about 2 s later, and
+turning it to 18 °C cleared it again, also about 2 s later. `3e` and `3f` did not change.
 
 ## Exchange
 
