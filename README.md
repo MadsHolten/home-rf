@@ -89,8 +89,8 @@ Exact repeats within 3 seconds are dropped.
 Depend on the protocol crates from git:
 
 ```toml
-home-rf-uponor = { git = "https://github.com/MadsHolten/home-rf", tag = "v0.4.0" }
-home-rf-wmbus = { git = "https://github.com/MadsHolten/home-rf", tag = "v0.4.0" }
+home-rf-uponor = { git = "https://github.com/MadsHolten/home-rf", tag = "v0.5.0" }
+home-rf-wmbus = { git = "https://github.com/MadsHolten/home-rf", tag = "v0.5.0" }
 ```
 
 ```rust
