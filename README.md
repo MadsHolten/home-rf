@@ -51,7 +51,7 @@ The crate is also a library, `uponor_wave_rf`. Use it to build the decoder into 
 program. Without default features it depends only on `serde_json`:
 
 ```toml
-uponor-wave-rf = { git = "https://github.com/MadsHolten/uponor-wave-rf", tag = "v0.2.1", default-features = false }
+uponor-wave-rf = { git = "https://github.com/MadsHolten/uponor-wave-rf", tag = "v0.2.2", default-features = false }
 ```
 
 

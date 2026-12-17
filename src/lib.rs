@@ -241,17 +241,20 @@ impl Decoder {
 
     /// Feed raw IQ bytes; `t_end` is the Unix time of the last sample.
     pub fn feed(&mut self, raw: &[u8], t_end: f64, on_packet: &mut dyn FnMut(Packet)) {
-        // Mix the carrier down to 0 Hz.
+        // Mix the carrier down to 0 Hz with a rotating phasor (re-anchored each block, so
+        // its rounding never builds up).
         self.hist.reserve(raw.len() / 2);
+        let (s0, c0) = self.phase.sin_cos();
+        let (sd, cd) = self.dphase.sin_cos();
+        let (mut c, mut s) = (c0, s0);
         for iq in raw.chunks_exact(2) {
-            let (s, c) = self.phase.sin_cos();
             let i = iq[0] as f32 - 127.4;
             let q = iq[1] as f32 - 127.4;
-            let (c, s) = (c as f32, s as f32);
-            self.hist.push(C { re: i * c - q * s, im: i * s + q * c });
-            self.phase += self.dphase;
+            let (cf, sf) = (c as f32, s as f32);
+            self.hist.push(C { re: i * cf - q * sf, im: i * sf + q * cf });
+            (c, s) = (c * cd - s * sd, s * cd + c * sd);
         }
-        self.phase %= 2.0 * PI;
+        self.phase = (self.phase + self.dphase * (raw.len() / 2) as f64) % (2.0 * PI);
 
         // Low-pass and decimate.
         let n = self.taps.len();
