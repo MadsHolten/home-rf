@@ -1,0 +1,26 @@
+[package]
+name = "uponor-wave-rf"
+version = "0.2.0"
+edition = "2021"
+description = "Receive-only RTL-SDR decoder for Uponor Smatrix Wave thermostats (868 MHz)"
+license = "MIT"
+repository = "https://github.com/MadsHolten/uponor-wave-rf"
+keywords = ["rtl-sdr", "uponor", "sdr", "cc1101", "home-automation"]
+categories = ["command-line-utilities"]
+
+[lib]
+name = "uponor_wave_rf"
+path = "src/lib.rs"
+
+[[bin]]
+name = "uponor-rf"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+ctrlc = "3"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = 3
+lto = true

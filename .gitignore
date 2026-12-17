@@ -2,3 +2,4 @@
 *.jsonl
 names.json
 __pycache__/
+target/

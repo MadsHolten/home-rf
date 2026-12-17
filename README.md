@@ -15,20 +15,53 @@ thermostat   ctl    room    set   min   max  seen     pk
 This is an independent project. It is not made, endorsed or supported by Uponor. It only
 listens and never transmits.
 
+It is written in Rust. It runs comfortably on a Raspberry Pi: four minutes of
+2.4 Msps IQ decode in about 7 s on an Apple M-series machine. Live, it reads 1.024 Msps.
+
 ## Requirements
 
 - An RTL-SDR dongle (tested with an RTL-SDR Blog V4).
-- `rtl_sdr` from librtlsdr (`brew install librtlsdr` or `apt install rtl-sdr`).
-- Python 3 with numpy.
+- `rtl_sdr` from librtlsdr (`brew install librtlsdr` or `apt install rtl-sdr`). The decoder
+  starts it and reads its output, so no USB library is linked in.
+- Rust, to build.
+
+## Build
+
+```sh
+cargo build --release          # binary: target/release/uponor-rf
+cargo install --path .         # or install it
+```
 
 ## Usage
 
 ```sh
-python3 uponor_rf.py                                  # live; logs to ./uponor.jsonl
-python3 uponor_rf.py --controllers 1e2c               # only your own system
-python3 uponor_rf.py --names names.json --quiet       # room names, table only
-python3 uponor_rf.py --file capture.cu8 --fc 868000000 --fs 2400000   # decode a recording
+uponor-rf                                        # live; logs to ./uponor.jsonl
+uponor-rf --controllers 1e2c                     # only your own system
+uponor-rf --names names.json --quiet             # room names, table only
+uponor-rf --file capture.cu8 --fc 868000000 --fs 2400000   # decode a recording
 ```
+
+Press Ctrl-C to stop. The final table is printed when the decoder exits.
+
+`uponor-rf --help` lists every option.
+
+### As a library
+
+The crate is also a library, `uponor_wave_rf`. Use it to build the decoder into your own
+program:
+
+```rust
+use uponor_wave_rf::{Decoder, parse};
+
+let mut dec = Decoder::new(868.2e6, 1.024e6);  // tuned frequency, sample rate
+dec.feed(&iq_bytes, unix_time_of_last_sample, &mut |pk| {
+    let r = parse(&pk.payload);
+    println!("{:?} room {:?} set {:?}", r.thermostat, r.get("room_c"), r.get("setpoint_c"));
+});
+```
+
+`Decoder::feed` takes raw `u8` IQ bytes as an RTL-SDR delivers them. `parse` reads a payload
+into the controller id, the thermostat id and the fields.
 
 ### Keep only your own system
 
