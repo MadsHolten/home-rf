@@ -9,12 +9,16 @@ struct Fake {
     rssi: u8,
     dead: bool,
     strobes: Vec<u8>,
+    /// Somebody else is sending.
+    busy: bool,
+    tx: Vec<u8>,
+    sent: Vec<Vec<u8>>,
 }
 
 impl Fake {
     fn new() -> Fake {
         // -110 dBm.
-        Fake { regs: [0; 0x40], marc: 1, fifo: vec![], freqest: 0, rssi: (-72i8) as u8, dead: false, strobes: vec![] }
+        Fake { regs: [0; 0x40], marc: 1, fifo: vec![], freqest: 0, rssi: (-72i8) as u8, dead: false, strobes: vec![], busy: false, tx: vec![], sent: vec![] }
     }
 
     fn packet(&mut self, payload: &[u8], crc_ok: bool, freqest_hz: f64) {
@@ -51,6 +55,12 @@ impl Spi for Fake {
                     strobe::SRX => self.marc = state::RX,
                     strobe::SIDLE => self.marc = state::IDLE,
                     strobe::SFRX => self.fifo.clear(),
+                    strobe::SFTX => self.tx.clear(),
+                    strobe::STX if !self.busy => {
+                        assert_eq!(self.marc, state::RX, "sent only after listening");
+                        self.sent.push(std::mem::take(&mut self.tx));
+                        self.marc = state::IDLE;
+                    }
                     _ => {}
                 }
             }
@@ -70,6 +80,7 @@ impl Spi for Fake {
                 }
             }
             (_, true, false) => b[1] = self.regs[a as usize],
+            (_, false, true) if a == reg::FIFO => self.tx.extend_from_slice(&b[1..]),
             (_, false, _) => self.regs[a as usize] = b[1],
         }
         Ok(())
@@ -206,12 +217,52 @@ fn sets_up_a_chip_that_lost_its_settings() {
 }
 
 #[test]
-fn never_transmits() {
+fn sends_once_and_listens_again() {
+    let mut r = Receiver::new(Fake::new(), UPONOR, Some(57e3), 0.0).unwrap();
+    assert!(r.send(&[7, 8, 9], 1.0).unwrap());
+    assert_eq!(r.spi.sent, [vec![3, 7, 8, 9]]);
+    assert_eq!(r.spi.marc, state::RX);
+    r.spi.packet(&[1], true, 0.0);
+    assert!(r.poll(1.1).unwrap().is_some());
+}
+
+#[test]
+fn does_not_send_over_others() {
+    let mut r = Receiver::new(Fake::new(), UPONOR, Some(57e3), 0.0).unwrap();
+    r.spi.busy = true;
+    assert!(!r.send(&[7], 1.0).unwrap());
+    assert!(r.spi.sent.is_empty() && r.spi.tx.is_empty());
+    assert_eq!(r.spi.marc, state::RX);
+    // A packet that has come in is read first.
+    r.spi.busy = false;
+    r.spi.packet(&[1], true, 0.0);
+    assert!(!r.send(&[7], 1.2).unwrap());
+    assert!(r.poll(1.3).unwrap().is_some());
+    assert!(r.send(&[7], 1.4).unwrap());
+}
+
+#[test]
+fn does_not_send_before_it_is_tuned_in() {
+    let mut r = receiver();
+    assert!(r.send(&[7], 1.0).is_err());
+    assert!(r.spi.sent.is_empty());
+}
+
+#[test]
+fn keeps_to_the_hours_airtime() {
+    let mut r = Receiver::new(Fake::new(), UPONOR, Some(57e3), 0.0).unwrap();
+    r.sent.push_back((0.0, 35.999));
+    assert!(r.send(&[7], 1.0).is_err());
+    assert!(r.spi.sent.is_empty());
+    assert!(r.send(&[7], 3700.0).unwrap());
+}
+
+#[test]
+fn never_transmits_by_itself() {
     let mut r = receiver();
     r.spi.packet(&[1], true, 0.0);
     for i in 0..2000 {
         r.poll(i as f64).unwrap();
     }
-    // STX is 0x35.
-    assert!(!r.spi.strobes.contains(&0x35));
+    assert!(!r.spi.strobes.contains(&strobe::STX));
 }

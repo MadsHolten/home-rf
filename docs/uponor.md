@@ -26,7 +26,9 @@ These are the defaults of a TI CC1101 radio. There is no encryption and no white
 The payload starts with a 5-byte header, `19 00 <controller id, 2 bytes> 11`.
 
 Then come records. Each record is a key byte followed by a big-endian 16-bit value. The last
-two bytes are not understood yet.
+two bytes are a checksum over everything before them in the payload: CRC-16/MODBUS (poly
+`0x8005` reflected, init `0xFFFF`), least significant byte first. It held for all of 99 packets.
+There is no counter: the same readings make the same packet.
 
 Temperatures are in **degrees Fahrenheit × 10**, as in Uponor's other interfaces. For example,
 `0x02DE` is 734, which is 73.4 °F or 23.0 °C.
@@ -58,6 +60,25 @@ Controllers also send these frames for each thermostat on their own every so oft
 setpoint change shows up within 4–6 seconds.
 
 There is also a short frame type, `11 08 <id> ff …`, that has not been decoded.
+
+## Setting a setpoint
+
+With a radio that can send ([a CC1101](cc1101.md)), a controller takes a new setpoint from the
+frame its thermostat would have sent: the room temperature, `3e`, `3f`, `3c` and the setpoint
+`3b`, with the checksum. `setpoint_frame` makes it from the thermostat's own last frame.
+
+What was seen, twice, on one system:
+
+1. The controller answered after 0.13 s with exactly the value sent.
+2. The thermostat still showed the old setpoint until it next sent its room temperature. The
+   controller's answer to that carried the new one, and the display changed. Thermostats send
+   about every four minutes, and also when a button is pressed.
+
+Turning the thermostat afterwards works as before. How long a setpoint sent this way stays has
+only been watched for minutes.
+
+Nothing in the protocol keeps you from setting a neighbour's heating. Don't: use only thermostat
+and controller ids you have found by turning your own.
 
 ## Telling your own system apart
 

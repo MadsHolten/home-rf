@@ -17,7 +17,8 @@ Bedroom      2c     22.7   15.5   5.0  35.0  13:42:11 3
 ```
 
 This is an independent project. It is not made, endorsed or supported by any of the makers
-whose devices it reads. It only listens and never transmits.
+whose devices it reads. The `home-rf` command only listens. The library can also set an Uponor
+thermostat through a CC1101 module ([docs/uponor.md](docs/uponor.md#setting-a-setpoint)).
 
 ## The parts
 
