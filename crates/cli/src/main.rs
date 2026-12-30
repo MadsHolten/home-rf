@@ -18,7 +18,7 @@ home-rf - receive-only decoder for home radio devices on 868 MHz, with an RTL-SD
 
 USAGE:
   home-rf <protocol> [options]            live from an RTL-SDR (starts rtl_sdr itself)
-  home-rf uponor --cc1101 /dev/spidev0.0  live from a CC1101 module on SPI
+  home-rf <protocol> --cc1101 /dev/spidev0.0  live from a CC1101 module on SPI
   home-rf <protocol> --file cap.cu8 --fc 868000000 --fs 2400000
 
 PROTOCOLS:
@@ -32,7 +32,7 @@ OPTIONS:
   --fs HZ              sample rate (default 1024000)
   --gain DB            tuner gain (default 15; a near controller overloads at 30)
   --ppm N              dongle frequency correction (default 0)
-  --cc1101 DEV         uponor: listen with a CC1101 module on SPI instead of a dongle, e.g.
+  --cc1101 DEV         listen with a CC1101 module on SPI instead of a dongle, e.g.
                        /dev/spidev0.0 (Linux)
   --offset HZ          the module's frequency offset, if known from an earlier run; without it
                        the first packets are used to find it
@@ -124,8 +124,8 @@ fn args() -> Args {
             _ => die(&format!("unknown option {k}\n\n{HELP}")),
         }
     }
-    if a.cc1101.is_some() && (a.protocol != Protocol::Uponor || a.file.is_some()) {
-        die("--cc1101 is for uponor, live");
+    if a.cc1101.is_some() && a.file.is_some() {
+        die("--cc1101 listens live: leave out --file");
     }
     a
 }
@@ -335,46 +335,52 @@ impl Uponor {
         }
         self.table.update(&pk, &time);
     }
+}
 
-    /// Listens with a CC1101 on SPI until Ctrl-C.
-    #[cfg(target_os = "linux")]
-    fn listen_cc1101(&mut self, dev: &str, offset: Option<f64>, stop: &AtomicBool) {
-        let start = std::time::Instant::now();
-        let fail = |e: std::io::Error| -> ! { die(&format!("{dev}: {e}")) };
-        let mut rx = home_rf_cc1101::Receiver::open(dev.as_ref(), home_rf_cc1101::UPONOR, offset, 0.0)
-            .unwrap_or_else(|e| fail(e));
-        eprintln!("CC1101 version {:02x} on {dev}", rx.version());
-        let mut tuning = rx.tuning();
-        while !stop.load(Ordering::SeqCst) {
-            let got = rx.poll(start.elapsed().as_secs_f64()).unwrap_or_else(|e| fail(e));
-            if let Some(f) = got {
-                self.packet(Packet {
-                    time: now(),
-                    mhz: f.carrier_hz / 1e6,
-                    snr_db: f.snr_db,
-                    payload: f.payload,
-                });
-            }
-            if rx.tuning() != tuning {
-                tuning = rx.tuning();
-                let what = if tuning.locked { "tuned in" } else { "looking" };
-                eprintln!("{what}: --offset {:.0}", tuning.offset_hz);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+/// Listens with a CC1101 on SPI until Ctrl-C.
+#[cfg(target_os = "linux")]
+fn listen_cc1101(
+    dev: &str,
+    profile: home_rf_cc1101::Profile,
+    offset: Option<f64>,
+    stop: &AtomicBool,
+    on_frame: &mut dyn FnMut(home_rf_cc1101::Frame),
+) {
+    let start = std::time::Instant::now();
+    let fail = |e: std::io::Error| -> ! { die(&format!("{dev}: {e}")) };
+    let mut rx =
+        home_rf_cc1101::Receiver::open(dev.as_ref(), profile, offset, 0.0).unwrap_or_else(|e| fail(e));
+    eprintln!("CC1101 version {:02x} on {dev}", rx.version());
+    let mut tuning = rx.tuning();
+    while !stop.load(Ordering::SeqCst) {
+        if let Some(f) = rx.poll(start.elapsed().as_secs_f64()).unwrap_or_else(|e| fail(e)) {
+            on_frame(f);
         }
-        let c = rx.counts();
-        eprintln!(
-            "{} packets, {} with a good CRC; noise {:.0} dBm",
-            c.packets,
-            c.good,
-            rx.noise_dbm().unwrap_or(f64::NAN)
-        );
+        if rx.tuning() != tuning {
+            tuning = rx.tuning();
+            let what = if tuning.locked { "tuned in" } else { "looking" };
+            eprintln!("{what}: --offset {:.0}", tuning.offset_hz);
+        }
+        std::thread::sleep(rx.poll_every());
     }
+    let c = rx.counts();
+    eprintln!(
+        "{} packets, {} with a good CRC; noise {:.0} dBm",
+        c.packets,
+        c.good,
+        rx.noise_dbm().unwrap_or(f64::NAN)
+    );
+}
 
-    #[cfg(not(target_os = "linux"))]
-    fn listen_cc1101(&mut self, _: &str, _: Option<f64>, _: &AtomicBool) {
-        die("--cc1101 needs Linux's /dev/spidev")
-    }
+#[cfg(not(target_os = "linux"))]
+fn listen_cc1101(
+    _: &str,
+    _: home_rf_cc1101::Profile,
+    _: Option<f64>,
+    _: &AtomicBool,
+    _: &mut dyn FnMut(home_rf_cc1101::Frame),
+) {
+    die("--cc1101 needs Linux's /dev/spidev")
 }
 
 impl Sink for Uponor {
@@ -398,34 +404,40 @@ struct Wmbus {
     table: Meters,
 }
 
+impl Wmbus {
+    fn telegram(&mut self, t: Telegram) {
+        let Some(h) = t.header() else { return };
+        if !self.keep.is_empty() && !self.keep.contains(&h.id) {
+            return;
+        }
+        if self.c.repeat(&t.frame) {
+            return;
+        }
+        let time = iso(t.time);
+        self.c.write(home_rf_wmbus::to_json(&t, &time));
+        if !self.c.quiet {
+            let what = techem::parse(&h, t.payload())
+                .map_or_else(|| format!("ci {:02x}", h.ci), |w| format!("{} {:.1} m3", w.kind.as_str(), w.total_m3()));
+            println!(
+                "{} {} {} {} {} {}",
+                &time[11..23],
+                t.mode.as_str(),
+                h.manufacturer,
+                h.id,
+                self.c.names.get(&h.id).map_or("", |s| s.as_str()),
+                what
+            );
+        }
+        self.table.update(&t, &time);
+    }
+}
+
 impl Sink for Wmbus {
     fn feed(&mut self, raw: &[u8], t_end: f64) {
         let mut got = Vec::new();
         self.dec.feed(raw, t_end, &mut |t| got.push(t));
         for t in got {
-            let Some(h) = t.header() else { continue };
-            if !self.keep.is_empty() && !self.keep.contains(&h.id) {
-                continue;
-            }
-            if self.c.repeat(&t.frame) {
-                continue;
-            }
-            let time = iso(t.time);
-            self.c.write(home_rf_wmbus::to_json(&t, &time));
-            if !self.c.quiet {
-                let what = techem::parse(&h, t.payload())
-                    .map_or_else(|| format!("ci {:02x}", h.ci), |w| format!("{} {:.1} m3", w.kind.as_str(), w.total_m3()));
-                println!(
-                    "{} {} {} {} {} {}",
-                    &time[11..23],
-                    t.mode.as_str(),
-                    h.manufacturer,
-                    h.id,
-                    self.c.names.get(&h.id).map_or("", |s| s.as_str()),
-                    what
-                );
-            }
-            self.table.update(&t, &time);
+            self.telegram(t);
         }
     }
 
@@ -455,6 +467,24 @@ fn main() {
         // rtl_sdr gets the same Ctrl-C and closes its output; then the table is printed.
         let _ = ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst));
     }
+    if let (Some(dev), Protocol::Wmbus) = (&a.cc1101, a.protocol) {
+        if a.meters.is_empty() {
+            eprintln!("no --meters given: logging every meter in range, the neighbours' too");
+        }
+        let mut w = Wmbus {
+            c,
+            dec: home_rf_wmbus::Decoder::new(a.fc, a.fs),
+            keep: a.meters.clone(),
+            table: Meters { names, state: BTreeMap::new() },
+        };
+        listen_cc1101(dev, home_rf_cc1101::WMBUS, a.offset, &stop, &mut |f| {
+            if let home_rf_wmbus::Reading::Whole(mode, frame) = home_rf_wmbus::from_sync(&f.payload) {
+                w.telegram(Telegram { time: now(), mhz: f.carrier_hz / 1e6, snr_db: f.snr_db, mode, frame });
+            }
+        });
+        w.finish();
+        return;
+    }
     if let Some(dev) = &a.cc1101 {
         let mut u = Uponor {
             c,
@@ -462,7 +492,9 @@ fn main() {
             keep: a.controllers.clone(),
             table: Table { names, state: BTreeMap::new() },
         };
-        u.listen_cc1101(dev, a.offset, &stop);
+        listen_cc1101(dev, home_rf_cc1101::UPONOR, a.offset, &stop, &mut |f| {
+            u.packet(Packet { time: now(), mhz: f.carrier_hz / 1e6, snr_db: f.snr_db, payload: f.payload });
+        });
         u.finish();
         return;
     }

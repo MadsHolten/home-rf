@@ -1,7 +1,7 @@
 # home-rf
 
 Receive-only decoders for the radio devices in a home: heating, meters and sensors that talk
-on 868 MHz. All you need is a cheap RTL-SDR dongle, or for Uponor a CC1101 module on a
+on 868 MHz. All you need is a cheap RTL-SDR dongle, or a CC1101 module on a
 Raspberry Pi ([docs/cc1101.md](docs/cc1101.md)).
 
 | Protocol | Devices | What is read | Docs |
@@ -38,7 +38,7 @@ wM-Bus (868.95 MHz) both fit with the dongle at 868.6 MHz and 2.048 Msps.
 
 ## Requirements
 
-- A receiver: an RTL-SDR dongle, as below, or a CC1101 module for Uponor.
+- A receiver: an RTL-SDR dongle, as below, or a CC1101 module (one for each protocol).
 - An RTL-SDR dongle (tested with an RTL-SDR Blog V4; check that `rtl_test` recognises it).
 - `rtl_sdr` from librtlsdr (`brew install librtlsdr` or `apt install rtl-sdr`). home-rf starts
   it and reads its output, so no USB library is linked in.
@@ -52,6 +52,7 @@ cargo install --path crates/cli      # or install it
 
 home-rf uponor                                   # live; logs to ./uponor.jsonl
 home-rf uponor --cc1101 /dev/spidev0.0           # with a CC1101 module (Linux)
+home-rf wmbus --cc1101 /dev/spidev1.0            # meters, with another
 home-rf uponor --controllers 1e2c                # only your own system
 home-rf uponor --names names.json --quiet        # room names, table only
 home-rf uponor --file capture.cu8 --fc 868000000 --fs 2400000   # decode a recording
