@@ -1,5 +1,5 @@
 //! A TI CC1101 radio module on SPI as a receiver for home-rf, in place of (or beside) an RTL-SDR.
-//! Receive only: the transmit strobe is never sent.
+//! It sends only when told to ([`Receiver::send`]), never by itself.
 //!
 //! The chip finds the sync word, slices the bits and checks the CRC itself, so the computer has
 //! next to nothing to do. The price is that it hears one protocol at a time ([`Profile`]).
@@ -105,6 +105,7 @@ mod reg {
     pub const TEST2: u8 = 0x2C;
     pub const TEST1: u8 = 0x2D;
     pub const TEST0: u8 = 0x2E;
+    pub const PATABLE: u8 = 0x3E;
     pub const FIFO: u8 = 0x3F;
 }
 
@@ -122,18 +123,26 @@ mod status {
 mod strobe {
     pub const SRES: u8 = 0x30;
     pub const SRX: u8 = 0x34;
+    pub const STX: u8 = 0x35;
     pub const SIDLE: u8 = 0x36;
     pub const SFRX: u8 = 0x3A;
+    pub const SFTX: u8 = 0x3B;
 }
 
 mod state {
     pub const IDLE: u8 = 1;
     pub const RX: u8 = 13;
     pub const RXFIFO_OVERFLOW: u8 = 17;
+    pub const TXFIFO_UNDERFLOW: u8 = 22;
 }
 
 const READ: u8 = 0x80;
 const BURST: u8 = 0x40;
+
+/// PATABLE for about 10 dBm at 868 MHz: under the 25 mW (14 dBm) allowed in 868.0-868.6 MHz.
+const POWER: u8 = 0xC5;
+/// The share of an hour's airtime allowed there without more ado is 1 %.
+const AIRTIME_S: f64 = 36.0;
 
 /// PKTSTATUS: a sync word has been found and its packet is coming in.
 const SYNC_FOUND: u8 = 0x08;
@@ -262,6 +271,8 @@ pub struct Receiver<S: Spi> {
     /// When the synthesiser was last calibrated, and when the chip was last seen listening.
     calibrated: f64,
     listening: f64,
+    /// When packets were sent in the last hour, and how long each took, s.
+    sent: VecDeque<(f64, f64)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -300,6 +311,7 @@ impl<S: Spi> Receiver<S> {
             noise_at: f64::NEG_INFINITY,
             calibrated: now,
             listening: now,
+            sent: VecDeque::new(),
         };
         r.set_up(now)?;
         Ok(r)
@@ -399,6 +411,7 @@ impl<S: Spi> Receiver<S> {
             (reg::TEST2, 0x81),
             (reg::TEST1, 0x35),
             (reg::TEST0, 0x09),
+            (reg::PATABLE, POWER),
         ];
         for (a, v) in settings {
             self.write(a, v)?;
@@ -499,6 +512,60 @@ impl<S: Spi> Receiver<S> {
             self.retune(now)?;
         }
         Ok(Some(frame))
+    }
+
+    /// Sends one packet, once, and listens again. `false`: a packet is coming in or the channel
+    /// is taken, and nothing was sent; try again a little later. It takes about 15 ms.
+    ///
+    /// Only once the module's offset is known ([`Tuning::locked`]): before that it would send
+    /// beside the channel. More than 1 % airtime in an hour is refused, as the band's rules say.
+    pub fn send(&mut self, payload: &[u8], now: f64) -> io::Result<bool> {
+        if payload.is_empty() || payload.len() > 61 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a payload is 1 to 61 bytes"));
+        }
+        if !self.tracker.tuning().locked {
+            return Err(io::Error::other("the module's frequency offset is not found yet"));
+        }
+        while self.sent.front().is_some_and(|(t, _)| now - t > 3600.0) {
+            self.sent.pop_front();
+        }
+        // Preamble, sync, length and CRC are 11 bytes.
+        let airtime = (payload.len() + 11) as f64 * 8.0 / self.profile.bitrate;
+        if self.sent.iter().map(|(_, s)| s).sum::<f64>() + airtime > AIRTIME_S {
+            return Err(io::Error::other("the hour's airtime is used up"));
+        }
+        let listening = self.steady(status::MARCSTATE)? & 0x1F == state::RX;
+        if !listening || self.status(status::PKTSTATUS)? & SYNC_FOUND != 0 {
+            return Ok(false);
+        }
+        self.strobe(strobe::SIDLE)?;
+        self.strobe(strobe::SFTX)?;
+        let mut buf = vec![reg::FIFO | BURST, payload.len() as u8];
+        buf.extend_from_slice(payload);
+        self.spi.transfer(&mut buf)?;
+        self.listen(now)?;
+        // The synthesiser settles and the signal strength becomes valid; from RX, the chip sends
+        // only if the channel is clear (MCSM1).
+        std::thread::sleep(Duration::from_millis(3));
+        self.strobe(strobe::STX)?;
+        let mut left = 40;
+        let done = loop {
+            match self.steady(status::MARCSTATE)? & 0x1F {
+                state::RX => break Ok(false),
+                state::IDLE => break Ok(true),
+                state::TXFIFO_UNDERFLOW => break Err(io::Error::other("the packet was cut off")),
+                _ if left == 0 => break Err(io::Error::other("the chip did not finish sending")),
+                _ => left -= 1,
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        if !matches!(done, Ok(false)) {
+            self.sent.push_back((now, airtime));
+        }
+        self.strobe(strobe::SIDLE)?;
+        self.strobe(strobe::SFTX)?;
+        self.listen(now)?;
+        done
     }
 
     /// Listening, and nothing to read: measures the noise, and now and then calibrates or looks
