@@ -1,7 +1,8 @@
 # home-rf
 
 Receive-only decoders for the radio devices in a home: heating, meters and sensors that talk
-on 868 MHz. All you need is a cheap RTL-SDR dongle.
+on 868 MHz. All you need is a cheap RTL-SDR dongle, or for Uponor a CC1101 module on a
+Raspberry Pi ([docs/cc1101.md](docs/cc1101.md)).
 
 | Protocol | Devices | What is read | Docs |
 | --- | --- | --- | --- |
@@ -27,6 +28,7 @@ It is a Cargo workspace written in Rust:
 | `home-rf-sdr` (`crates/sdr`) | The radio part, the same for every protocol. Raw RTL-SDR IQ in. A `Channel` per protocol mixes its frequency to 0 Hz, filters, decimates and finds bursts. `fsk` demodulates and slices bits. Also the CRC-16 the protocols use |
 | `home-rf-uponor` (`crates/uponor`) | Uponor: the channel, the packet framing and the payload |
 | `home-rf-wmbus` (`crates/wmbus`) | Wireless M-Bus: the channel, modes T and C, frame formats A and B, the header, and Techem's readings |
+| `home-rf-cc1101` (`crates/cc1101`) | A CC1101 module on SPI as the radio, in place of the dongle and `home-rf-sdr`. Finds the module's own frequency offset |
 | `home-rf` (`crates/cli`) | The command `home-rf <protocol>`: live from a dongle or from a recording, a JSON-lines log and a table |
 
 One dongle can serve several protocols at once if their frequencies fit in its sample rate.
@@ -35,6 +37,7 @@ wM-Bus (868.95 MHz) both fit with the dongle at 868.6 MHz and 2.048 Msps.
 
 ## Requirements
 
+- A receiver: an RTL-SDR dongle, as below, or a CC1101 module for Uponor.
 - An RTL-SDR dongle (tested with an RTL-SDR Blog V4; check that `rtl_test` recognises it).
 - `rtl_sdr` from librtlsdr (`brew install librtlsdr` or `apt install rtl-sdr`). home-rf starts
   it and reads its output, so no USB library is linked in.
@@ -47,6 +50,7 @@ cargo build --release                # binary: target/release/home-rf
 cargo install --path crates/cli      # or install it
 
 home-rf uponor                                   # live; logs to ./uponor.jsonl
+home-rf uponor --cc1101 /dev/spidev0.0           # with a CC1101 module (Linux)
 home-rf uponor --controllers 1e2c                # only your own system
 home-rf uponor --names names.json --quiet        # room names, table only
 home-rf uponor --file capture.cu8 --fc 868000000 --fs 2400000   # decode a recording
@@ -65,6 +69,8 @@ Press Ctrl-C to stop. The final table is printed when it exits.
 
 - `--gain` is in dB and defaults to 15. A device close to the dongle can overload it at higher
   gain.
+- `--cc1101` listens with a module on that SPI device, and `--offset` is its frequency offset,
+  if known.
 - `--ppm` corrects the dongle's frequency error.
 - `--names` takes a JSON file that maps device ids to names:
   `{ "1a2b": "Living room" }`.
@@ -89,8 +95,8 @@ Exact repeats within 3 seconds are dropped.
 Depend on the protocol crates from git:
 
 ```toml
-home-rf-uponor = { git = "https://github.com/MadsHolten/home-rf", tag = "v0.5.0" }
-home-rf-wmbus = { git = "https://github.com/MadsHolten/home-rf", tag = "v0.5.0" }
+home-rf-uponor = { git = "https://github.com/MadsHolten/home-rf", tag = "v0.6.0" }
+home-rf-wmbus = { git = "https://github.com/MadsHolten/home-rf", tag = "v0.6.0" }
 ```
 
 ```rust

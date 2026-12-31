@@ -18,6 +18,7 @@ home-rf - receive-only decoder for home radio devices on 868 MHz, with an RTL-SD
 
 USAGE:
   home-rf <protocol> [options]            live from an RTL-SDR (starts rtl_sdr itself)
+  home-rf uponor --cc1101 /dev/spidev0.0  live from a CC1101 module on SPI
   home-rf <protocol> --file cap.cu8 --fc 868000000 --fs 2400000
 
 PROTOCOLS:
@@ -31,6 +32,10 @@ OPTIONS:
   --fs HZ              sample rate (default 1024000)
   --gain DB            tuner gain (default 15; a near controller overloads at 30)
   --ppm N              dongle frequency correction (default 0)
+  --cc1101 DEV         uponor: listen with a CC1101 module on SPI instead of a dongle, e.g.
+                       /dev/spidev0.0 (Linux)
+  --offset HZ          the module's frequency offset, if known from an earlier run; without it
+                       the first packets are used to find it
   --log PATH           JSON-lines file to append to (default <protocol>.jsonl)
   --names PATH         JSON file {\"1a2b\": \"Living room\", ...} naming devices
   --controllers IDS    uponor: comma-separated controller ids to keep, e.g. 1e2c; the radio
@@ -52,6 +57,8 @@ struct Args {
     file: Option<String>,
     fc: f64,
     fs: f64,
+    cc1101: Option<String>,
+    offset: Option<f64>,
     gain: String,
     ppm: String,
     log: String,
@@ -85,6 +92,8 @@ fn args() -> Args {
         file: None,
         fc,
         fs,
+        cc1101: None,
+        offset: None,
         gain: "15".into(),
         ppm: "0".into(),
         log: log.into(),
@@ -99,6 +108,8 @@ fn args() -> Args {
             "--file" => a.file = Some(val("--file")),
             "--fc" => a.fc = val("--fc").parse().unwrap_or_else(|_| die("--fc: a number in Hz")),
             "--fs" => a.fs = val("--fs").parse().unwrap_or_else(|_| die("--fs: a number in Hz")),
+            "--cc1101" => a.cc1101 = Some(val("--cc1101")),
+            "--offset" => a.offset = Some(val("--offset").parse().unwrap_or_else(|_| die("--offset: a number in Hz"))),
             "--gain" => a.gain = val("--gain"),
             "--ppm" => a.ppm = val("--ppm"),
             "--log" => a.log = val("--log"),
@@ -112,6 +123,9 @@ fn args() -> Args {
             }
             _ => die(&format!("unknown option {k}\n\n{HELP}")),
         }
+    }
+    if a.cc1101.is_some() && (a.protocol != Protocol::Uponor || a.file.is_some()) {
+        die("--cc1101 is for uponor, live");
     }
     a
 }
@@ -295,36 +309,80 @@ struct Uponor {
     table: Table,
 }
 
+impl Uponor {
+    fn packet(&mut self, pk: Packet) {
+        let r = parse(&pk.payload);
+        if !self.keep.is_empty() && !r.controller.as_ref().is_some_and(|c| self.keep.contains(c)) {
+            return;
+        }
+        if self.c.repeat(&pk.payload) {
+            return;
+        }
+        let time = iso(pk.time);
+        self.c.write(home_rf_uponor::to_json(&pk, &time));
+        if !self.c.quiet {
+            let tid = r.thermostat.clone().unwrap_or_else(|| "?".into());
+            let vals: Vec<String> =
+                ["room_c", "setpoint_c"].iter().filter_map(|k| r.get(k).map(|v| format!("{k}={v}"))).collect();
+            println!(
+                "{} {:<10} {:<4} {} {}",
+                &time[11..23],
+                r.from().as_str(),
+                tid,
+                self.c.names.get(&tid).map_or("", |s| s.as_str()),
+                vals.join(" ")
+            );
+        }
+        self.table.update(&pk, &time);
+    }
+
+    /// Listens with a CC1101 on SPI until Ctrl-C.
+    #[cfg(target_os = "linux")]
+    fn listen_cc1101(&mut self, dev: &str, offset: Option<f64>, stop: &AtomicBool) {
+        let start = std::time::Instant::now();
+        let fail = |e: std::io::Error| -> ! { die(&format!("{dev}: {e}")) };
+        let mut rx = home_rf_cc1101::Receiver::open(dev.as_ref(), home_rf_cc1101::UPONOR, offset, 0.0)
+            .unwrap_or_else(|e| fail(e));
+        eprintln!("CC1101 version {:02x} on {dev}", rx.version());
+        let mut tuning = rx.tuning();
+        while !stop.load(Ordering::SeqCst) {
+            let got = rx.poll(start.elapsed().as_secs_f64()).unwrap_or_else(|e| fail(e));
+            if let Some(f) = got {
+                self.packet(Packet {
+                    time: now(),
+                    mhz: f.carrier_hz / 1e6,
+                    snr_db: f.snr_db,
+                    payload: f.payload,
+                });
+            }
+            if rx.tuning() != tuning {
+                tuning = rx.tuning();
+                let what = if tuning.locked { "tuned in" } else { "looking" };
+                eprintln!("{what}: --offset {:.0}", tuning.offset_hz);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let c = rx.counts();
+        eprintln!(
+            "{} packets, {} with a good CRC; noise {:.0} dBm",
+            c.packets,
+            c.good,
+            rx.noise_dbm().unwrap_or(f64::NAN)
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn listen_cc1101(&mut self, _: &str, _: Option<f64>, _: &AtomicBool) {
+        die("--cc1101 needs Linux's /dev/spidev")
+    }
+}
+
 impl Sink for Uponor {
     fn feed(&mut self, raw: &[u8], t_end: f64) {
         let mut got = Vec::new();
         self.dec.feed(raw, t_end, &mut |p| got.push(p));
         for pk in got {
-            let r = parse(&pk.payload);
-            if !self.keep.is_empty() && !r.controller.as_ref().is_some_and(|c| self.keep.contains(c)) {
-                continue;
-            }
-            if self.c.repeat(&pk.payload) {
-                continue;
-            }
-            let time = iso(pk.time);
-            self.c.write(home_rf_uponor::to_json(&pk, &time));
-            if !self.c.quiet {
-                let tid = r.thermostat.clone().unwrap_or_else(|| "?".into());
-                let vals: Vec<String> = ["room_c", "setpoint_c"]
-                    .iter()
-                    .filter_map(|k| r.get(k).map(|v| format!("{k}={v}")))
-                    .collect();
-                println!(
-                    "{} {:<10} {:<4} {} {}",
-                    &time[11..23],
-                    r.from().as_str(),
-                    tid,
-                    self.c.names.get(&tid).map_or("", |s| s.as_str()),
-                    vals.join(" ")
-                );
-            }
-            self.table.update(&pk, &time);
+            self.packet(pk);
         }
     }
 
@@ -391,6 +449,23 @@ fn main() {
         .open(&a.log)
         .unwrap_or_else(|e| die(&format!("{}: {e}", a.log)));
     let c = Common { log, names: names.clone(), live: a.file.is_none(), quiet: a.quiet, seen: HashMap::new() };
+    let stop = Arc::new(AtomicBool::new(false));
+    if a.file.is_none() {
+        let stop = stop.clone();
+        // rtl_sdr gets the same Ctrl-C and closes its output; then the table is printed.
+        let _ = ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst));
+    }
+    if let Some(dev) = &a.cc1101 {
+        let mut u = Uponor {
+            c,
+            dec: home_rf_uponor::Decoder::new(a.fc, a.fs),
+            keep: a.controllers.clone(),
+            table: Table { names, state: BTreeMap::new() },
+        };
+        u.listen_cc1101(dev, a.offset, &stop);
+        u.finish();
+        return;
+    }
     let (mut sink, carrier): (Box<dyn Sink>, f64) = match a.protocol {
         Protocol::Uponor => (
             Box::new(Uponor {
@@ -435,12 +510,6 @@ fn main() {
         return;
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
-    {
-        let stop = stop.clone();
-        // rtl_sdr gets the same Ctrl-C and closes its output; then the table is printed.
-        let _ = ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst));
-    }
     let mut child = Command::new("rtl_sdr")
         .args(["-f", &format!("{}", a.fc as u64), "-s", &format!("{}", a.fs as u64)])
         .args(["-g", &a.gain, "-p", &a.ppm, "-"])

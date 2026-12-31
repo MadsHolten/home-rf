@@ -1,0 +1,13 @@
+[package]
+name = "home-rf-cc1101"
+description = "A TI CC1101 module on SPI as home-rf's radio, for 2-FSK packet protocols such as Uponor Smatrix Wave"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["cc1101", "spi", "raspberry-pi", "uponor", "radio"]
+
+[dependencies]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

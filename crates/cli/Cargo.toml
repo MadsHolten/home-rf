@@ -1,6 +1,6 @@
 [package]
 name = "home-rf"
-description = "Receive-only decoder for home radio devices on 868 MHz with an RTL-SDR: Uponor thermostats, Wireless M-Bus meters"
+description = "Receive-only decoder for home radio devices on 868 MHz with an RTL-SDR or a CC1101: Uponor thermostats, Wireless M-Bus meters"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,6 +16,7 @@ path = "src/main.rs"
 home-rf-sdr.workspace = true
 home-rf-uponor.workspace = true
 home-rf-wmbus.workspace = true
+home-rf-cc1101.workspace = true
 serde_json.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 ctrlc = "3"

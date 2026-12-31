@@ -1,17 +1,18 @@
 [workspace]
 resolver = "2"
-members = ["crates/sdr", "crates/uponor", "crates/wmbus", "crates/cli"]
+members = ["crates/sdr", "crates/uponor", "crates/wmbus", "crates/cc1101", "crates/cli"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/MadsHolten/home-rf"
 
 [workspace.dependencies]
-home-rf-sdr = { path = "crates/sdr", version = "0.5.0" }
-home-rf-uponor = { path = "crates/uponor", version = "0.5.0" }
-home-rf-wmbus = { path = "crates/wmbus", version = "0.5.0" }
+home-rf-sdr = { path = "crates/sdr", version = "0.6.0" }
+home-rf-uponor = { path = "crates/uponor", version = "0.6.0" }
+home-rf-wmbus = { path = "crates/wmbus", version = "0.6.0" }
+home-rf-cc1101 = { path = "crates/cc1101", version = "0.6.0" }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]
