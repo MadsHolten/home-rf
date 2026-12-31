@@ -210,6 +210,60 @@ pub fn frame_from_chips(chips: &[u8]) -> Option<(Mode, Vec<u8>)> {
     None
 }
 
+/// What a radio chip has handed over so far of what follows the sync word ([`from_sync`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// So far so good, and more is to come.
+    More,
+    /// Not a telegram: noise that looked like the sync word.
+    Noise,
+    /// A telegram, but damaged on the way.
+    Damaged,
+    /// The whole of it: the frame without its CRCs, which passed.
+    Whole(Mode, Vec<u8>),
+}
+
+/// The sync word for a radio chip that finds it itself, such as a CC1101: mode C's, and the end
+/// of mode T's preamble and sync.
+pub const SYNC_WORD: [u8; 2] = [0x54, 0x3D];
+
+/// Reads the bytes a radio chip took in after [`SYNC_WORD`], as they come. Noise is told apart
+/// after the first 12 bytes of a telegram at the latest, by the CRC they end in.
+pub fn from_sync(raw: &[u8]) -> Reading {
+    if raw.len() < 2 {
+        return Reading::More;
+    }
+    if raw[..2] == C_FORMAT_B {
+        let b = &raw[2..];
+        return match b.first() {
+            None => Reading::More,
+            Some(&l) if l < 13 => Reading::Noise,
+            Some(&l) if b.len() < l as usize + 1 => Reading::More,
+            Some(_) => deblock_b(b).map_or(Reading::Damaged, |f| Reading::Whole(Mode::C, f)),
+        };
+    }
+    let c = raw[..2] == C_FORMAT_A;
+    let (mode, b, broken) = if c {
+        (Mode::C, raw[2..].to_vec(), false)
+    } else {
+        let chips = fsk::pattern(raw);
+        let b = decode_3of6(&chips);
+        let broken = b.len() < chips.len() / 12;
+        (Mode::T, b, broken)
+    };
+    if b.len() < 12 {
+        return if broken { Reading::Noise } else { Reading::More };
+    }
+    if b[0] < 11 || !crc_ok(&b[..10], &b[10..12]) {
+        return Reading::Noise;
+    }
+    let n = b[0] as usize + 1;
+    if b.len() < n + 2 * (1 + (n - 10).div_ceil(16)) {
+        return if broken { Reading::Damaged } else { Reading::More };
+    }
+    deblock_a(&b).map_or(Reading::Damaged, |f| Reading::Whole(mode, f))
+}
+
 /// The channel wM-Bus T1 and C1 meters are heard on.
 pub fn channel() -> ChannelConfig {
     ChannelConfig {
@@ -367,6 +421,57 @@ pub(crate) mod tests {
         chips.extend(encode_3of6(&block_a(&f)));
         chips.extend_from_slice(&[1, 0, 1]);
         assert_eq!(frame_from_chips(&chips), Some((Mode::T, f)));
+    }
+
+    /// Reads `raw` a byte at a time: how many it took, and what came of it.
+    fn read(raw: &[u8]) -> (usize, Reading) {
+        (0..=raw.len())
+            .map(|n| (n, from_sync(&raw[..n])))
+            .find(|(_, r)| *r != Reading::More)
+            .unwrap_or((raw.len(), Reading::More))
+    }
+
+    #[test]
+    fn reads_a_telegram_as_it_comes() {
+        let f = frame();
+        let a = block_a(&f);
+        // Mode T: the chips packed into bytes, and noise after them.
+        let mut chips = encode_3of6(&a);
+        chips.resize(chips.len().div_ceil(8) * 8, 0);
+        let mut t = fsk::bytes(&chips);
+        let whole = t.len();
+        t.extend([0x55; 20]);
+        assert_eq!(read(&t), (whole, Reading::Whole(Mode::T, f.clone())));
+        // Mode C, format A.
+        let mut c = [&C_FORMAT_A[..], &a].concat();
+        let whole = c.len();
+        c.extend([0xFF; 20]);
+        assert_eq!(read(&c), (whole, Reading::Whole(Mode::C, f.clone())));
+        // Format B, whose L counts its CRC.
+        let mut b = f.clone();
+        b[0] = (b.len() + 1) as u8;
+        let crc = crc(&b).to_be_bytes();
+        let b = [&C_FORMAT_B[..], &b, &crc].concat();
+        assert_eq!(read(&b), (b.len(), Reading::Whole(Mode::C, f)));
+    }
+
+    #[test]
+    fn tells_noise_from_a_damaged_telegram() {
+        let a = block_a(&frame());
+        assert_eq!(read(&[0x00; 30]).1, Reading::Noise);
+        assert_eq!(read(&[0xA7; 30]).1, Reading::Noise);
+        let c = |i: usize| {
+            let mut c = [&C_FORMAT_A[..], &a].concat();
+            c[i] ^= 1;
+            read(&c)
+        };
+        assert_eq!(c(5), (14, Reading::Noise));
+        assert_eq!(c(25).1, Reading::Damaged);
+        // A chip group that is no code, after the header.
+        let mut chips = encode_3of6(&a);
+        chips[12 * 15..12 * 16].fill(1);
+        chips.resize(chips.len().div_ceil(8) * 8, 0);
+        assert_eq!(read(&fsk::bytes(&chips)).1, Reading::Damaged);
     }
 
     #[test]

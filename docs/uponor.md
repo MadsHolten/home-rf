@@ -70,12 +70,13 @@ frame its thermostat would have sent: the room temperature, `3e`, `3f`, `3c` and
 What was seen, twice, on one system:
 
 1. The controller answered after 0.13 s with exactly the value sent.
-2. The thermostat still showed the old setpoint until it next sent its room temperature. The
-   controller's answer to that carried the new one, and the display changed. Thermostats send
-   about every four minutes, and also when a button is pressed.
+2. The thermostat kept the old setpoint until it next sent its room temperature. The
+   controller's answer to that carried the new one. Thermostats send about every four minutes,
+   and also when a button is pressed. The display shows the room temperature; the first press of
+   a button shows the setpoint.
 
-Turning the thermostat afterwards works as before. How long a setpoint sent this way stays has
-only been watched for minutes.
+Turning the thermostat afterwards works as before. A setpoint sent this way has been
+watched to stay for ten hours.
 
 Nothing in the protocol keeps you from setting a neighbour's heating. Don't: use only thermostat
 and controller ids you have found by turning your own.

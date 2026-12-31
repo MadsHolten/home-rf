@@ -1,15 +1,17 @@
 //! A TI CC1101 radio module on SPI as a receiver for home-rf, in place of (or beside) an RTL-SDR.
 //! It sends only when told to ([`Receiver::send`]), never by itself.
 //!
-//! The chip finds the sync word, slices the bits and checks the CRC itself, so the computer has
-//! next to nothing to do. The price is that it hears one protocol at a time ([`Profile`]).
+//! The chip finds the sync word and slices the bits itself, so the computer has next to nothing
+//! to do. The price is that it hears one protocol at a time ([`Profile`]).
 //!
 //! Cheap modules have crystals tens of kHz off at 868 MHz, more than a receiver of the right
 //! bandwidth tolerates. [`Tracker`] finds a module's own offset: the receiver starts out wide,
 //! and tunes in and narrows once a few packets have said where they came in.
 //!
-//! [`Receiver::poll`] is called every 10 ms or so. No interrupt pin is needed: a packet waits in
-//! the chip's FIFO until it is read.
+//! [`Receiver::poll`] is called every [`Receiver::poll_every`]. No interrupt pin is needed. An
+//! Uponor packet waits in the chip's FIFO until it is read. A meter's telegram is longer than the
+//! FIFO, so it is read while it comes in, and `poll` takes as long as the rest of it (at most
+//! about 40 ms).
 
 use std::collections::VecDeque;
 use std::io;
@@ -29,17 +31,41 @@ pub trait Spi {
 /// The crystal on every common CC1101 module.
 const XTAL_HZ: f64 = 26e6;
 
-/// What to listen for: a 2-FSK protocol with variable-length packets framed as the CC1101 does
-/// it (sync word sent twice, length byte, payload, CRC-16/CMS over both).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// How the packets of a protocol are framed.
+#[derive(Clone, Copy, Debug)]
+pub enum Framing {
+    /// As the CC1101 does it: the sync word twice, a length byte, the payload, and a CRC-16/CMS
+    /// over both. Longer packets than `max_len` are ignored; it is at most 61, so that a packet
+    /// fits in the FIFO.
+    Packet { max_len: u8 },
+    /// The sync word once, and then whatever the protocol says: `read` is given the bytes so far,
+    /// as they come in.
+    Stream { read: fn(&[u8]) -> Taken },
+}
+
+/// What [`Framing::Stream`]'s `read` makes of the bytes so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    More,
+    /// Not a packet: noise that looked like the sync word.
+    Noise,
+    /// A packet, but damaged.
+    Damaged,
+    /// A whole one, its checks passed.
+    Whole,
+}
+
+/// What to listen for: a 2-FSK protocol.
+#[derive(Clone, Copy, Debug)]
 pub struct Profile {
     pub carrier_hz: f64,
     pub bitrate: f64,
     pub deviation_hz: f64,
-    /// The 16-bit sync word; it is sent twice.
     pub sync: [u8; 2],
-    /// Longer packets are ignored. At most 61, so that a packet fits in the FIFO.
-    pub max_len: u8,
+    pub framing: Framing,
+    /// The channel filter once the module's offset is known, and while it is being looked for.
+    pub filter_hz: f64,
+    pub search_hz: f64,
 }
 
 /// Uponor Smatrix Wave thermostats and controllers (see `home-rf-uponor`).
@@ -48,13 +74,40 @@ pub const UPONOR: Profile = Profile {
     bitrate: 38_400.0,
     deviation_hz: 20e3,
     sync: [0xD3, 0x91],
-    max_len: 61,
+    framing: Framing::Packet { max_len: 61 },
+    // Room for the senders' own spread.
+    filter_hz: 162e3,
+    // Hears a module or sender up to about 80 kHz off.
+    search_hz: 325e3,
 };
 
-/// A packet whose CRC was right.
+/// Wireless M-Bus meters in modes T1 and C1 (see `home-rf-wmbus`). A [`Frame`]'s payload is the
+/// raw bytes after the sync word: give them to [`home_rf_wmbus::from_sync`].
+pub const WMBUS: Profile = Profile {
+    carrier_hz: home_rf_wmbus::CARRIER_HZ,
+    bitrate: home_rf_wmbus::CHIP_RATE,
+    deviation_hz: 50e3,
+    sync: home_rf_wmbus::SYNC_WORD,
+    framing: Framing::Stream { read: wmbus },
+    filter_hz: 325e3,
+    search_hz: 406e3,
+};
+
+fn wmbus(raw: &[u8]) -> Taken {
+    use home_rf_wmbus::Reading;
+    match home_rf_wmbus::from_sync(raw) {
+        Reading::More => Taken::More,
+        Reading::Noise => Taken::Noise,
+        Reading::Damaged => Taken::Damaged,
+        Reading::Whole(..) => Taken::Whole,
+    }
+}
+
+/// A packet whose checks passed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
-    /// The payload (after the length byte, without the CRC).
+    /// The payload: after the length byte and without the CRC, or for a [`Framing::Stream`]
+    /// everything after the sync word (and up to a few bytes too many).
     pub payload: Vec<u8>,
     pub rssi_dbm: f64,
     /// The signal over the noise floor, dB.
@@ -66,7 +119,8 @@ pub struct Frame {
 /// What has come in since the receiver started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
-    /// Packets with a sync word, the CRC right or not.
+    /// Packets that came in, the CRC right or not. Of a [`Framing::Stream`], those whose
+    /// beginning was right: a short sync word is found in noise too.
     pub packets: u64,
     /// Those whose CRC was right.
     pub good: u64,
@@ -136,6 +190,10 @@ mod state {
     pub const TXFIFO_UNDERFLOW: u8 = 22;
 }
 
+/// PKTLEN while listening to a [`Framing::Stream`]: not used by the chip then, but not what it is
+/// after a reset either.
+const STREAM_LEN: u8 = 0xFE;
+
 const READ: u8 = 0x80;
 const BURST: u8 = 0x40;
 
@@ -147,17 +205,15 @@ const AIRTIME_S: f64 = 36.0;
 /// PKTSTATUS: a sync word has been found and its packet is coming in.
 const SYNC_FOUND: u8 = 0x08;
 
-/// A channel filter: MDMCFG4's upper half and the intermediate frequency (FSCTRL1) that suits it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Filter {
-    chanbw: u8,
-    fsctrl1: u8,
+/// The nearest channel filter: MDMCFG4's upper half and the intermediate frequency (FSCTRL1) that
+/// suits it, which is to be over half the filter's width.
+fn filter(hz: f64) -> (u8, u8) {
+    let width = |v: u8| XTAL_HZ / (8.0 * (4 + (v & 3)) as f64 * (1u32 << (v >> 2)) as f64);
+    let v = (0..16u8)
+        .min_by(|a, b| (width(*a) - hz).abs().total_cmp(&(width(*b) - hz).abs()))
+        .expect("not empty");
+    (v << 4, if width(v) > 200e3 { 0x0C } else { 0x08 })
 }
-
-/// 325 kHz: hears a module or sender up to about 80 kHz off.
-const WIDE: Filter = Filter { chanbw: 0x50, fsctrl1: 0x0C };
-/// 162 kHz: for 38.4 kbit/s at 20 kHz deviation, with room for the senders' own spread.
-const NARROW: Filter = Filter { chanbw: 0x90, fsctrl1: 0x08 };
 
 /// Where the receiver is tuned.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -298,7 +354,7 @@ impl<S: Spi> Receiver<S> {
     /// Resets the chip, checks that it is one, and starts listening. `now` is any clock in
     /// seconds that only goes forward; the same goes for [`Receiver::poll`].
     pub fn new(spi: S, profile: Profile, known_offset_hz: Option<f64>, now: f64) -> io::Result<Self> {
-        if profile.max_len == 0 || profile.max_len > 61 {
+        if matches!(profile.framing, Framing::Packet { max_len } if !(1..=61).contains(&max_len)) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "max_len must be 1 to 61"));
         }
         let mut r = Receiver {
@@ -315,6 +371,16 @@ impl<S: Spi> Receiver<S> {
         };
         r.set_up(now)?;
         Ok(r)
+    }
+
+    /// How often to call [`Receiver::poll`]: a controller answers a thermostat after about
+    /// 120 ms, and the chip does not listen until a packet has been read; a meter's telegram
+    /// fills the FIFO in 5 ms.
+    pub fn poll_every(&self) -> Duration {
+        Duration::from_millis(match self.profile.framing {
+            Framing::Packet { .. } => 10,
+            Framing::Stream { .. } => 2,
+        })
     }
 
     pub fn tuning(&self) -> Tuning {
@@ -379,20 +445,30 @@ impl<S: Spi> Receiver<S> {
         self.version = version;
         let p = self.profile;
         let (rate_e, rate_m) = data_rate(p.bitrate);
+        // Variable length, the CRC checked, and the signal strength after each packet; or
+        // whatever comes until told to stop. Never whitening or an address check.
+        let (len, control1, control0) = match p.framing {
+            Framing::Packet { max_len } => (max_len, 0x04, 0x05),
+            Framing::Stream { .. } => (STREAM_LEN, 0x00, 0x02),
+        };
+        // 2-FSK, and 30 of the 32 sync bits, or all 16.
+        let sync_mode = if len == STREAM_LEN { 0x02 } else { 0x03 };
+        // The data sheet's receiver settings by filter width, and TI's own for wM-Bus.
+        let (foc, bs, agc, front) = match p.framing {
+            Framing::Packet { .. } => (0x16, 0x6C, [0x43, 0x40, 0x91], 0x56),
+            Framing::Stream { .. } => (0x2E, 0xBF, [0x43, 0x09, 0xB5], 0xB6),
+        };
         let settings = [
             // GDO0 goes high while a packet comes in; not needed, but handy on a scope.
             (reg::IOCFG0, 0x06),
             (reg::SYNC1, p.sync[0]),
             (reg::SYNC0, p.sync[1]),
-            (reg::PKTLEN, p.max_len),
-            // RSSI and LQI after each packet; no address check.
-            (reg::PKTCTRL1, 0x04),
-            // Variable length, CRC on, no whitening.
-            (reg::PKTCTRL0, 0x05),
+            (reg::PKTLEN, len),
+            (reg::PKTCTRL1, control1),
+            (reg::PKTCTRL0, control0),
             (reg::FSCTRL0, 0x00),
             (reg::MDMCFG3, rate_m),
-            // 2-FSK, 30 of the 32 sync bits.
-            (reg::MDMCFG2, 0x03),
+            (reg::MDMCFG2, sync_mode),
             // 4 preamble bytes; the channel spacing is not used.
             (reg::MDMCFG1, 0x22),
             (reg::DEVIATN, deviation(p.deviation_hz)),
@@ -401,12 +477,12 @@ impl<S: Spi> Receiver<S> {
             // Calibrate when going from IDLE to RX.
             (reg::MCSM0, 0x18),
             // Frequency compensation up to a quarter of the filter's bandwidth.
-            (reg::FOCCFG, 0x16),
-            (reg::BSCFG, 0x6C),
-            (reg::AGCCTRL2, 0x43),
-            (reg::AGCCTRL1, 0x40),
-            (reg::AGCCTRL0, 0x91),
-            (reg::FREND1, 0x56),
+            (reg::FOCCFG, foc),
+            (reg::BSCFG, bs),
+            (reg::AGCCTRL2, agc[0]),
+            (reg::AGCCTRL1, agc[1]),
+            (reg::AGCCTRL0, agc[2]),
+            (reg::FREND1, front),
             (reg::FREND0, 0x10),
             (reg::TEST2, 0x81),
             (reg::TEST1, 0x35),
@@ -428,14 +504,14 @@ impl<S: Spi> Receiver<S> {
     /// Tunes to where the tracker says and listens.
     fn tune(&mut self, rate_e: u8, now: f64) -> io::Result<()> {
         let t = self.tracker.tuning();
-        let filter = if t.locked { NARROW } else { WIDE };
+        let (chanbw, fsctrl1) = filter(if t.locked { self.profile.filter_hz } else { self.profile.search_hz });
         let f = frequency(self.profile.carrier_hz + t.offset_hz);
         self.strobe(strobe::SIDLE)?;
         self.write(reg::FREQ2, f[0])?;
         self.write(reg::FREQ1, f[1])?;
         self.write(reg::FREQ0, f[2])?;
-        self.write(reg::FSCTRL1, filter.fsctrl1)?;
-        self.write(reg::MDMCFG4, filter.chanbw | rate_e)?;
+        self.write(reg::FSCTRL1, fsctrl1)?;
+        self.write(reg::MDMCFG4, chanbw | rate_e)?;
         // The wide filter lets more noise in: measure it anew.
         self.noise_dbm = None;
         self.noise_at = now;
@@ -454,9 +530,106 @@ impl<S: Spi> Receiver<S> {
         Ok(())
     }
 
-    /// Takes a packet if one has come in. Call it every 10 ms or so: a controller answers a
-    /// thermostat after about 120 ms, and the chip does not listen until a packet has been read.
+    /// Takes a packet if one has come in. Call it every [`Receiver::poll_every`].
     pub fn poll(&mut self, now: f64) -> io::Result<Option<Frame>> {
+        match self.profile.framing {
+            Framing::Packet { .. } => self.poll_packet(now),
+            Framing::Stream { read } => self.poll_stream(read, now),
+        }
+    }
+
+    /// Reads what comes in after the sync word until `read` has a whole packet or gives up.
+    fn poll_stream(&mut self, read: fn(&[u8]) -> Taken, now: f64) -> io::Result<Option<Frame>> {
+        if !self.stream_waits()? {
+            // Once a second: is the chip still listening?
+            if now - self.noise_at >= 1.0 {
+                if !self.in_rx()? {
+                    // It may just be on its way there.
+                    std::thread::sleep(Duration::from_millis(2));
+                    if !self.in_rx()? {
+                        self.noise_at = now;
+                        self.set_up(now)?;
+                        return Ok(None);
+                    }
+                }
+                self.idle(now)?;
+            }
+            return Ok(None);
+        }
+        let rssi_dbm = dbm(self.status(status::RSSI)?);
+        let mut raw = Vec::with_capacity(128);
+        let mut dry = 0;
+        let taken = loop {
+            let n = self.steady(status::RXBYTES)?;
+            if n & 0x80 != 0 {
+                // It came faster than it was read.
+                break Taken::Damaged;
+            }
+            // The last byte in the FIFO is left until there are more: read while another comes
+            // in, it can come out twice (the chip's errata).
+            if n > 1 {
+                let mut buf = vec![0u8; n as usize];
+                buf[0] = reg::FIFO | READ | BURST;
+                self.spi.transfer(&mut buf)?;
+                raw.extend_from_slice(&buf[1..]);
+                dry = 0;
+                match read(&raw) {
+                    Taken::More => {}
+                    t => break t,
+                }
+            } else {
+                dry += 1;
+                if dry > 20 {
+                    break Taken::Noise;
+                }
+            }
+            std::thread::sleep(Duration::from_micros(500));
+        };
+        // The frequency estimate stays put once the chip stops listening.
+        self.strobe(strobe::SIDLE)?;
+        let freqest = self.status(status::FREQEST)?;
+        self.listen(now)?;
+        if taken == Taken::Noise {
+            return Ok(None);
+        }
+        self.counts.packets += 1;
+        if taken != Taken::Whole {
+            return Ok(None);
+        }
+        self.good(raw, rssi_dbm, freqest, now).map(Some)
+    }
+
+    /// Whether bytes of a stream wait in the FIFO.
+    fn stream_waits(&mut self) -> io::Result<bool> {
+        match self.status(status::RXBYTES)? {
+            // Every bit high: nothing drives the line. (The FIFO never holds that many.)
+            0xFF => Err(no_answer("the line is high")),
+            n => Ok(n != 0),
+        }
+    }
+
+    fn in_rx(&mut self) -> io::Result<bool> {
+        Ok(self.steady(status::MARCSTATE)? & 0x1F == state::RX)
+    }
+
+    /// A packet whose checks passed: follows its frequency.
+    fn good(&mut self, payload: Vec<u8>, rssi_dbm: f64, freqest: u8, now: f64) -> io::Result<Frame> {
+        self.counts.good += 1;
+        let freqest = freqest as i8 as f64 * XTAL_HZ / 16384.0;
+        let was = self.tracker.tuning();
+        let frame = Frame {
+            payload,
+            rssi_dbm,
+            snr_db: rssi_dbm - self.noise_dbm.unwrap_or(-105.0),
+            carrier_hz: self.profile.carrier_hz + freqest + if was.locked { 0.0 } else { was.offset_hz },
+        };
+        if self.tracker.heard(freqest, now).is_some() {
+            self.retune(now)?;
+        }
+        Ok(frame)
+    }
+
+    fn poll_packet(&mut self, now: f64) -> io::Result<Option<Frame>> {
         let st = self.steady(status::MARCSTATE)?;
         match st & 0x1F {
             // Every bit high: nothing drives the line.
@@ -491,7 +664,7 @@ impl<S: Spi> Receiver<S> {
             }
             return Ok(None);
         }
-        let freqest = self.status(status::FREQEST)? as i8 as f64 * XTAL_HZ / 16384.0;
+        let freqest = self.status(status::FREQEST)?;
         let mut buf = vec![0u8; n.min(64) + 1];
         buf[0] = reg::FIFO | READ | BURST;
         self.spi.transfer(&mut buf)?;
@@ -499,19 +672,7 @@ impl<S: Spi> Receiver<S> {
         self.listening = now;
         self.counts.packets += 1;
         let Some((payload, rssi)) = unpack(&buf[1..]) else { return Ok(None) };
-        self.counts.good += 1;
-        let rssi_dbm = dbm(rssi);
-        let was = self.tracker.tuning();
-        let frame = Frame {
-            payload,
-            rssi_dbm,
-            snr_db: rssi_dbm - self.noise_dbm.unwrap_or(-105.0),
-            carrier_hz: self.profile.carrier_hz + freqest + if was.locked { 0.0 } else { was.offset_hz },
-        };
-        if self.tracker.heard(freqest, now).is_some() {
-            self.retune(now)?;
-        }
-        Ok(Some(frame))
+        self.good(payload, dbm(rssi), freqest, now).map(Some)
     }
 
     /// Sends one packet, once, and listens again. `false`: a packet is coming in or the channel
@@ -520,6 +681,9 @@ impl<S: Spi> Receiver<S> {
     /// Only once the module's offset is known ([`Tuning::locked`]): before that it would send
     /// beside the channel. More than 1 % airtime in an hour is refused, as the band's rules say.
     pub fn send(&mut self, payload: &[u8], now: f64) -> io::Result<bool> {
+        if matches!(self.profile.framing, Framing::Stream { .. }) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "this protocol is only listened to"));
+        }
         if payload.is_empty() || payload.len() > 61 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a payload is 1 to 61 bytes"));
         }
@@ -579,8 +743,12 @@ impl<S: Spi> Receiver<S> {
             return Ok(());
         }
         // A brown-out resets the chip without a word, and it would then listen for nothing.
-        // PKTLEN is 0xFF after a reset.
-        if self.read(reg::PKTLEN)? != self.profile.max_len {
+        // SYNC1 is 0xD3 after a reset, as Uponor's is, but PKTLEN is 0xFF.
+        let len = match self.profile.framing {
+            Framing::Packet { max_len } => max_len,
+            Framing::Stream { .. } => STREAM_LEN,
+        };
+        if self.read(reg::PKTLEN)? != len {
             return self.set_up(now);
         }
         let v = dbm(self.status(status::RSSI)?);

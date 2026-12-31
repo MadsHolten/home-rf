@@ -165,6 +165,7 @@ dependencies = [
 name = "home-rf-cc1101"
 version = "0.6.0"
 dependencies = [
+ "home-rf-wmbus",
  "libc",
 ]
 
