@@ -213,8 +213,9 @@ pub const SETPOINT_RANGE_C: (f64, f64) = (5.0, 35.0);
 /// sent itself (`last`: its ids, room temperature and flags). `eco_setback_c` is what its
 /// controller says ([`parse`]), used if `last` does not carry it.
 ///
-/// The controller answers within about 0.2 s with the new setpoint; the thermostat's own display
-/// follows when it next sends, which it does every few minutes.
+/// The controller answers within about 0.2 s with the new setpoint; the thermostat is
+/// told when it next sends, which it does every few minutes. Its display shows the room; press a
+/// button on it to see the setpoint.
 ///
 /// `None` if `last` is not a thermostat's own, with a good checksum, or the setpoint is outside
 /// [`SETPOINT_RANGE_C`].
